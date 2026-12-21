@@ -1,21 +1,20 @@
 use crate::mixer::{Mixer, StemSet, SAMPLE_RATE, STEM_NAMES};
+use crate::muscriptor::{self, Download};
 use crate::pipeline::{Job, Status};
 use crate::player::{AudioSettings, Player};
 use crate::settings::{Action, SettingsDialog};
-use crate::finder::{CandidateStatus, FinderConfig, FinderJob, FinderStatus};
 use crate::store;
 use crate::tab::load::{is_tab_file, TAB_EXT};
-use crate::tab::search::{query_for, SITES};
 use crate::tab::view::TabView;
 use crate::tab::{TabDoc, TrackKind};
-use crate::{decode, tab};
-use eframe::egui::{self, Button, Color32, DragValue, ProgressBar, RichText, Slider, TextEdit};
+use crate::{tab, transcribe};
+use eframe::egui::{self, Button, Color32, DragValue, ProgressBar, RichText, Slider};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 const AUDIO_KEY: &str = "audio_settings";
-const FINDER_KEY: &str = "finder_settings";
+const MODEL_KEY: &str = "transcription_settings";
 const AUDIO_EXT: [&str; 3] = ["wav", "mp3", "flac"];
 
 pub struct App {
@@ -32,21 +31,13 @@ pub struct App {
     tabs: Tabs,
     show_mixer: bool,
     ctx: egui::Context,
-    finder_cfg: FinderConfig,
-    finder: Option<FinderJob>,
-    finder_window: bool,
-    /// Finder result already applied for the current song.
-    finder_applied: bool,
-}
-
-enum FinderAction {
-    Open(String),
-    Use(PathBuf),
+    model: muscriptor::Settings,
+    download: Option<Download>,
+    transcription: Option<transcribe::Job>,
 }
 
 #[derive(Default)]
 struct Tabs {
-    query: String,
     doc: Option<TabDoc>,
     /// Loaded tab file not yet copied into the song dir.
     pending: Option<PathBuf>,
@@ -58,12 +49,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let audio: AudioSettings =
             cc.storage.and_then(|s| eframe::get_value(s, AUDIO_KEY)).unwrap_or_default();
-        let finder: FinderConfig = cc.storage.and_then(|s| eframe::get_value(s, FINDER_KEY)).unwrap_or_default();
-        Self::create(&cc.egui_ctx, audio, finder, files)
+        let model: muscriptor::Settings = cc.storage.and_then(|s| eframe::get_value(s, MODEL_KEY)).unwrap_or_default();
+        let mut app: Self = Self::create(&cc.egui_ctx, audio, files);
+        app.model = model;
+        app
     }
 
     /// Songs and tab files are routed by extension.
-    pub fn create(ctx: &egui::Context, audio: AudioSettings, finder_cfg: FinderConfig, files: Vec<PathBuf>) -> Self {
+    pub fn create(ctx: &egui::Context, audio: AudioSettings, files: Vec<PathBuf>) -> Self {
         let mixer: Arc<Mixer> = Arc::new(Mixer::new());
         let player: Result<Player, String> = Player::start(mixer.clone(), &audio).map_err(|e| format!("{e:#}"));
         let mut app: Self = Self {
@@ -79,10 +72,9 @@ impl App {
             tabs: Tabs::default(),
             show_mixer: true,
             ctx: ctx.clone(),
-            finder_cfg,
-            finder: None,
-            finder_window: false,
-            finder_applied: false,
+            model: muscriptor::Settings::default(),
+            download: None,
+            transcription: None,
         };
         let (tabs, songs): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_tab_file(p));
         if let Some(p) = songs.into_iter().last() {
@@ -116,11 +108,8 @@ impl App {
         self.track = None;
         self.song_dir = None;
         self.message = None;
-        self.tabs = Tabs { query: query_for(&path, decode::read_tags(&path)), ..Tabs::default() };
-        if let Some(f) = self.finder.take() {
-            f.cancel.store(true, Ordering::Relaxed);
-        }
-        self.finder_applied = false;
+        self.tabs = Tabs::default();
+        self.cancel_transcription();
         self.job = Some(Job::spawn(path, ctx.clone()));
     }
 
@@ -188,101 +177,61 @@ impl App {
         }
     }
 
-    fn start_finder(&mut self) {
-        let q: String = self.tabs.query.trim().to_owned();
-        if q.is_empty() {
+    fn cancel_transcription(&mut self) {
+        if let Some(t) = self.transcription.take() {
+            t.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_transcription(&mut self) {
+        let (Some((input, set)), Some(dir)) = (&self.track, &self.song_dir) else { return };
+        if !self.model.size.installed() {
+            self.message = Some(("Download the MuScriptor model in ⚙ Settings → Transcription first.".into(), true));
+            self.open_settings();
             return;
         }
-        if let Some(f) = self.finder.take() {
-            f.cancel.store(true, Ordering::Relaxed);
-        }
-        let parts: Vec<String> = ["guitar", "bass", "drums"].map(String::from).to_vec();
-        self.finder = Some(FinderJob::spawn(self.finder_cfg.clone(), q, parts, self.ctx.clone()));
-        self.finder_applied = false;
-        self.finder_window = true;
+        let meta: (String, String) = transcribe::meta_for(input);
+        self.transcription = Some(transcribe::Job::spawn(set.clone(), self.model.size, dir.clone(), meta, self.ctx.clone()));
     }
 
-    /// Load the finder's pick once, unless the user already has a tab.
-    fn poll_finder(&mut self) {
-        let Some(f) = &self.finder else { return };
-        let chosen: Option<PathBuf> = {
-            let st: MutexGuard<'_, FinderStatus> = f.status.lock().unwrap();
-            if st.done { st.chosen.clone() } else { None }
-        };
-        if let Some(p) = chosen
-            && !self.finder_applied
-        {
-            self.finder_applied = true;
-            if self.tabs.doc.is_none() {
-                self.open_tab(&p);
-                self.message = Some((format!("Tab finder loaded {}", p.file_name().unwrap_or_default().to_string_lossy()), false));
+    fn poll_transcription(&mut self) {
+        let Some(job) = &self.transcription else { return };
+        let Some(res) = job.status.lock().unwrap().result.take() else { return };
+        self.transcription = None;
+        match res {
+            Ok(out) => {
+                self.open_tab(&out.path);
+                if self.tabs.doc.is_some() {
+                    self.tabs.view.offset = out.offset as f32;
+                    self.save_offset();
+                    self.message = Some(("Transcription loaded. It's a draft: check it against the recording.".into(), false));
+                }
+                let _ = std::fs::remove_file(&out.path);
             }
+            Err(e) if e.to_string() == "cancelled" => {}
+            Err(e) => self.message = Some((format!("Transcription failed: {e:#}"), true)),
         }
     }
 
-    fn finder_window(&mut self, ctx: &egui::Context) {
-        let Some(f) = &self.finder else { return };
-        let mut open: bool = self.finder_window;
-        let mut action: Option<FinderAction> = None;
-        egui::Window::new("💡 Tab finder").open(&mut open).default_width(620.0).show(ctx, |ui| {
-            let st: MutexGuard<'_, FinderStatus> = f.status.lock().unwrap();
-            ui.horizontal(|ui| {
-                if !st.done {
-                    ui.spinner();
-                }
-                ui.label(&st.stage);
-            });
-            if let Some(e) = &st.error {
-                ui.colored_label(Color32::LIGHT_RED, e);
+    fn poll_download(&mut self) {
+        let Some(dl) = &self.download else { return };
+        let Some(res) = dl.result.lock().unwrap().take() else { return };
+        let size: muscriptor::Size = dl.size;
+        self.download = None;
+        match res {
+            Ok(()) => {
+                self.model.size = size;
+                self.model.accepted = true;
+                self.message = Some(("MuScriptor model installed. Use 🎼 Transcribe on a loaded song.".into(), false));
             }
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                for c in &st.candidates {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.add(ProgressBar::new(c.score.clamp(0.0, 1.0)).desired_width(46.0).text(format!("{:.2}", c.score)));
-                        ui.label(RichText::new(&c.title).strong());
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak(&c.domain);
-                        if !c.instrument.is_empty() {
-                            ui.label(format!("· {}", c.instrument));
-                        }
-                        if !c.format.is_empty() {
-                            ui.label(format!("· {}", c.format));
-                        }
-                        let (text, color): (String, Color32) = match &c.status {
-                            CandidateStatus::Pending => ("pending".into(), ui.visuals().weak_text_color()),
-                            CandidateStatus::Downloaded(_) => ("✔ downloaded".into(), Color32::LIGHT_GREEN),
-                            CandidateStatus::BrowserOnly(why) => (format!("🌐 browser only: {why}"), Color32::YELLOW),
-                            CandidateStatus::Failed(why) => (format!("✖ {why}"), Color32::LIGHT_RED),
-                        };
-                        ui.colored_label(color, text);
-                    });
-                    if !c.reason.is_empty() {
-                        ui.small(&c.reason);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Open in browser").clicked() {
-                            action = Some(FinderAction::Open(c.url.clone()));
-                        }
-                        if let CandidateStatus::Downloaded(p) = &c.status
-                            && ui.small_button("Use this tab").clicked()
-                        {
-                            action = Some(FinderAction::Use(p.clone()));
-                        }
-                    });
-                }
-            });
-        });
-        self.finder_window = open;
-        match action {
-            Some(FinderAction::Open(url)) => {
-                if let Err(e) = open::that_detached(&url) {
-                    self.message = Some((format!("Cannot open browser: {e}"), true));
-                }
-            }
-            Some(FinderAction::Use(p)) => self.open_tab(&p),
-            None => {}
+            Err(e) if e == "cancelled" => {}
+            Err(e) => self.message = Some((format!("Model download failed: {e}"), true)),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(SettingsDialog::new(&self.audio, &self.model));
         }
     }
 
@@ -310,9 +259,6 @@ impl App {
                         self.save_offset();
                     } else if self.tabs.doc.is_none() {
                         self.restore_tab();
-                    }
-                    if self.tabs.doc.is_none() && self.finder.is_none() && !self.finder_cfg.llm_model.trim().is_empty() {
-                        self.start_finder();
                     }
                 }
                 Err(e) if e.to_string() == "cancelled" => {}
@@ -436,29 +382,29 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("🔎 Tabs:");
-            ui.add(TextEdit::singleline(&mut self.tabs.query).desired_width(220.0).hint_text("Artist Title"));
-            let q: String = self.tabs.query.trim().to_owned();
-            for site in &SITES {
-                if ui.add_enabled(!q.is_empty(), Button::new(site.label).small()).on_hover_text("Opens in your browser").clicked()
-                    && let Err(e) = open::that_detached((site.url)(&q))
-                {
-                    self.message = Some((format!("Cannot open browser: {e}"), true));
+            let can: bool = self.track.is_some() && self.transcription.is_none();
+            let btn = ui
+                .add_enabled(can, Button::new("🎼 Transcribe").small())
+                .on_hover_text("Write a guitar, bass and drum tab from the stems with MuScriptor (replaces the current tab)")
+                .on_disabled_hover_text("Open a song first");
+            if btn.clicked() {
+                self.start_transcription();
+            }
+            if let Some(job) = &self.transcription {
+                let (stage, p): (String, f32) = {
+                    let st = job.status.lock().unwrap();
+                    (st.stage.clone(), st.progress)
+                };
+                ui.add(ProgressBar::new(p).desired_width(160.0).show_percentage());
+                ui.weak(stage);
+                if ui.small_button("Cancel").clicked() {
+                    self.cancel_transcription();
                 }
             }
-            let configured: bool = !self.finder_cfg.llm_model.trim().is_empty();
-            let finder_btn = ui
-                .add_enabled(configured && !q.is_empty(), Button::new("💡 Find with local model").small())
-                .on_hover_text("Search, rank with your local LLM and download from permitted sources")
-                .on_disabled_hover_text("Configure a local model in ⚙ Settings");
-            if finder_btn.clicked() {
-                self.start_finder();
-            }
-            if self.finder.is_some() && ui.small_button("Results").clicked() {
-                self.finder_window = true;
-            }
+            ui.separator();
+            ui.label("📄 Tab:");
             if self.tabs.doc.is_none() {
-                ui.weak("…or drop a tab file here.");
+                ui.weak("none – drop a tab file here.");
                 return;
             }
             ui.separator();
@@ -514,7 +460,7 @@ impl App {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, AUDIO_KEY, &self.audio);
-        eframe::set_value(storage, FINDER_KEY, &self.finder_cfg);
+        eframe::set_value(storage, MODEL_KEY, &self.model);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -545,8 +491,8 @@ impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx: egui::Context = ui.ctx().clone();
         self.poll_job();
-        self.poll_finder();
-        self.finder_window(&ctx);
+        self.poll_download();
+        self.poll_transcription();
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for p in dropped {
@@ -574,8 +520,8 @@ impl App {
                     self.export_stems();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚙ Settings").clicked() && self.settings.is_none() {
-                        self.settings = Some(SettingsDialog::new(&self.audio, &self.finder_cfg));
+                    if ui.button("⚙ Settings").clicked() {
+                        self.open_settings();
                     }
                 });
             });
@@ -584,13 +530,30 @@ impl App {
         let audio_err: Option<String> = self.audio_error();
         if let Some(dlg) = &mut self.settings {
             let info = self.player.as_ref().ok().map(|p| &p.info);
-            match dlg.show(&ctx, info, audio_err.as_deref()) {
+            let dl: Option<(muscriptor::Size, f32)> = self.download.as_ref().map(|d| (d.size, *d.progress.lock().unwrap()));
+            match dlg.show(&ctx, info, audio_err.as_deref(), dl) {
                 Action::None => {}
-                Action::Apply(a, f) => {
+                Action::Apply(a, m) => {
                     if a != self.audio || self.player.is_err() {
                         self.apply_audio(a);
                     }
-                    self.finder_cfg = f;
+                    self.model = m;
+                }
+                Action::Download(size) => {
+                    if self.download.is_none() {
+                        self.model.accepted = true;
+                        self.download = Some(Download::spawn(size, ctx.clone()));
+                    }
+                }
+                Action::CancelDownload => {
+                    if let Some(d) = &self.download {
+                        d.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                Action::RemoveModel(size) => {
+                    if let Err(e) = size.remove() {
+                        self.message = Some((format!("Could not remove the model: {e:#}"), true));
+                    }
                 }
                 Action::Close => self.settings = None,
             }
@@ -603,7 +566,7 @@ impl App {
             if let Some((m, err)) = &self.message {
                 ui.colored_label(if *err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }, m);
             } else if audio_err.is_none() {
-                ui.label("Drop a song (WAV/MP3/FLAC) or a tab (GP/MusicXML/MuseScore/TXT) anywhere. Space = play/pause, PgUp/PgDn = turn page.");
+                ui.label("Drop a song (WAV/MP3/FLAC) or a tab (GP/MusicXML/MuseScore/TXT) anywhere, or 🎼 Transcribe one. Space = play/pause, PgUp/PgDn = turn page.");
             }
         });
 
@@ -644,7 +607,7 @@ impl App {
             } else {
                 ui.centered_and_justified(|ui| {
                     let hint: &str = if busy {
-                        "Load or drop a tab file (Guitar Pro, MusicXML, MuseScore, text) to see the notation here."
+                        "Load or drop a tab file (Guitar Pro, MusicXML, MuseScore, text), or press 🎼 Transcribe, to see the notation here."
                     } else {
                         "Open or drop an audio file to split it into stems."
                     };

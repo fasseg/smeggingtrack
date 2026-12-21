@@ -16,8 +16,7 @@ finish-args:
   # Audio: PulseAudio protocol (pipewire-pulse) plus native PipeWire
   - --socket=pulseaudio
   - --filesystem=xdg-run/pipewire-0
-  # Optional tab finder: talks to a local model server / SearXNG and downloads
-  # tab files from sites whose robots.txt permits it
+  # Optional MuScriptor transcription model download (Hugging Face)
   - --share=network
   # Convenience read access; file dialogs and drag & drop also work via portals
   - --filesystem=xdg-music:ro

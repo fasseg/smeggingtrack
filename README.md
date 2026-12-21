@@ -22,7 +22,7 @@
 - [Usage](#usage)
   - [Command line](#command-line)
   - [Keyboard shortcuts](#keyboard-shortcuts)
-- [Tab finder setup](#tab-finder-setup)
+- [Transcription (MuScriptor)](#transcription-muscriptor)
 - [Configuration and data locations](#configuration-and-data-locations)
 - [Supported formats](#supported-formats)
 - [Limitations](#limitations)
@@ -37,7 +37,7 @@ the window and it separates the song into six stems with the
 guitar, piano and other. This runs locally on your CPU. Mute your own instrument and you have a
 backing track. Load a tab or score and it is shown next to the mixer, following playback.
 
-Everything runs offline, except the optional tab finder and the one-time model download.
+Everything runs offline, except the one-time model downloads.
 
 ## Features
 
@@ -58,13 +58,10 @@ Everything runs offline, except the optional tab finder and the one-time model d
     automatically during playback.
   - Draws drum parts as a drum grid (crash, ride, hi-hat, toms, snare, kick).
   - Has an adjustable offset for each song, so the tab lines up with the recording.
-- **Tab search links.** The song's artist and title come from its tags or file name. One click
-  searches Songsterr, Ultimate Guitar or the web in your browser.
-- **Local-LLM tab finder (optional).** A local model, served through any OpenAI-compatible
-  endpoint (Ollama, llama.cpp, LM Studio), ranks the results of your own SearXNG instance.
-  SmeggingTrack downloads a tab only from sites whose `robots.txt` allows it. Songsterr,
-  Ultimate Guitar and MuseScore forbid automated access, so it never downloads from them; their
-  results open in your browser instead.
+- **Tab transcription (optional).** [MuScriptor](https://github.com/muscriptor/muscriptor) turns
+  the guitar, bass and drum stems into a Guitar Pro tab: notes are fitted to a detected beat grid
+  and guitar and bass notes get string and fret positions. It runs locally; the model is a
+  separate download you opt into, because its license is non-commercial.
 
 ## Screenshots
 
@@ -74,7 +71,7 @@ Everything runs offline, except the optional tab finder and the one-time model d
 
 | Stem separation | Settings |
 | --- | --- |
-| ![Separation progress](docs/screenshots/separating.png) | ![Audio device and tab finder settings](docs/screenshots/settings.png) |
+| ![Separation progress](docs/screenshots/separating.png) | ![Audio device and transcription settings](docs/screenshots/settings.png) |
 
 The screenshots are rendered headlessly from the real UI by a test (CPU rasterizer, no display
 needed). To regenerate them, give the test two songs: the first is shown fully separated, and
@@ -149,7 +146,9 @@ time. It is cached in `~/.cache/ort.pyke.io`.
    **Parts**, toggle **Collapse repeats** and **Follow**, and use **Offset** to align the tab
    with the recording. The page auto-fits; when it would get too small it splits into pages
    that turn with playback. SmeggingTrack remembers the tab and offset for each song.
-4. Optional: **⚙ Settings** selects the audio output and configures the tab finder.
+4. Optional: **🎼 Transcribe** writes a tab from the stems (see
+   [Transcription](#transcription-muscriptor)). **⚙ Settings** selects the audio output and
+   manages the transcription model.
 
 ### Command line
 
@@ -157,6 +156,8 @@ time. It is cached in `~/.cache/ort.pyke.io`.
 smeggingtrack [song] [tab]                  # open a song and/or a tab file
 smeggingtrack --separate <input> <outdir>   # headless: write the six stem WAVs
 smeggingtrack --list-devices                # list audio systems and output devices
+smeggingtrack --transcribe <song> <out.gp5> [--medium] [--accept-model-license]
+                                            # headless: separate + transcribe to Guitar Pro 5
 ```
 
 ### Keyboard shortcuts
@@ -167,38 +168,36 @@ smeggingtrack --list-devices                # list audio systems and output devi
 | `PageDown` / `→` | Next notation page |
 | `PageUp` / `←` | Previous notation page |
 
-## Tab finder setup
+## Transcription (MuScriptor)
 
-The tab finder is optional and fully local. It needs two services:
+**🎼 Transcribe** writes a draft tab for the loaded song. It needs the MuScriptor model, which
+is not bundled:
 
-1. **A model server with an OpenAI-compatible API.** For example, with
-   [Ollama](https://ollama.com):
+1. Open **⚙ Settings → Transcription**, pick a model size and read the terms.
+   - **Small** (126 MB) is faster; **Medium** (325 MB) is more accurate.
+2. Tick **I accept CC BY-NC 4.0 and these conditions** and press **⬇ Download**. The files come
+   from [`fpp-ableton/muscriptor-onnx`](https://huggingface.co/fpp-ableton/muscriptor-onnx)
+   (pinned revision, SHA256-verified). No Hugging Face account is needed.
+3. Load a song and press **🎼 Transcribe**. The result replaces the current tab, is saved with
+   the song like any other tab, and its offset is set to the first detected downbeat.
 
-   ```sh
-   ollama pull qwen3:8b
-   ollama serve            # endpoint: http://localhost:11434/v1
-   ```
+How it works:
 
-   llama.cpp's `llama-server` and LM Studio work too.
+- The guitar, bass and drum stems are resampled to 16 kHz mono and transcribed in 5-second
+  chunks. Each pass is restricted to the matching MuScriptor instrument groups (guitar:
+  acoustic, clean and distorted; bass: acoustic and electric; drums). Notes that start where
+  the stem is silent are dropped.
+- A beat grid is estimated from the onsets (tempo by autocorrelation, beats by dynamic
+  programming, downbeat from kick and bass emphasis). Notes are quantized to sixteenths in 4/4.
+  The tempo map follows the song, so the tab stays in sync with playback.
+- Guitar (standard or drop-D) and bass (4- or 5-string) notes get string and fret positions
+  that keep the hand in one place and avoid wide stretches.
 
-2. **A [SearXNG](https://docs.searxng.org) instance with JSON output enabled.** Add this to
-   `settings.yml`:
-
-   ```yaml
-   search:
-     formats:
-       - html
-       - json
-   ```
-
-Then enter both URLs and the model name under **⚙ Settings → Tab finder** (use **Test
-connection** to check them). Once a model is set, the finder runs automatically after a song
-without a saved tab finishes loading; **💡 Find with local model** starts it by hand.
-
-For each search, SmeggingTrack sends the results to the model, which ranks them and picks the
-best candidates. A file is downloaded only when the site's `robots.txt` allows it and the site
-is not on the built-in blocklist (Songsterr, Ultimate Guitar, MuseScore). Every other candidate
-gets an **Open in browser** button.
+**License of the model.** The MuScriptor weights are licensed
+[CC BY-NC 4.0](https://huggingface.co/fpp-ableton/muscriptor-onnx/blob/main/NOTICE.md), for
+non-commercial use only. Their conditions of use also require that you hold all the necessary
+rights to the music you transcribe. SmeggingTrack itself remains MIT-licensed and does not
+ship the weights.
 
 ## Configuration and data locations
 
@@ -207,9 +206,11 @@ gets an **Open in browser** button.
 | Separated stems, saved tab, tab offset | `~/.cache/smeggingtrack/<sha256 of song>/` |
 | Model, if not packaged | `~/.local/share/smeggingtrack/htdemucs_6s.onnx` (downloaded on first run, SHA256-verified) |
 | Packaged model | `/usr/share/smeggingtrack/` (Arch), `/app/share/smeggingtrack/` (Flatpak) |
-| Window, audio and tab finder settings | eframe storage in `~/.local/share/smeggingtrack/` |
+| MuScriptor model (optional) | `~/.local/share/smeggingtrack/muscriptor/{small,medium}/` |
+| Window, audio and transcription settings | eframe storage in `~/.local/share/smeggingtrack/` |
 
-Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different model file.
+Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different separation model, and
+`SMEGGINGTRACK_MUSCRIPTOR_DIR` to keep the MuScriptor models somewhere else.
 
 ## Supported formats
 
@@ -230,6 +231,9 @@ Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different model fil
 - **Guitar Pro 8 audio sync points are not used.** Align the tab with the offset control instead.
 - **Rhythm is shown by spacing.** Note positions and short stems show the rhythm; full standard
   notation (beams, rests, note heads) is not drawn.
+- **Transcriptions are drafts.** They are 4/4 only, quantized to sixteenths, without bends,
+  slides or other techniques, and inherit any stem-separation bleed. Guitar suffers most,
+  because the guitar stem is the weakest. Fast passages and dense chords need checking by ear.
 - **Guitar and piano are the weakest stems.** Drums, bass and vocals separate more cleanly.
 
 ## Credits and licenses
@@ -244,6 +248,11 @@ Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different model fil
 - [Symphonia](https://github.com/pdeljanov/Symphonia) (MPL-2.0): audio decoding.
 - [cpal](https://github.com/RustAudio/cpal) (Apache-2.0): audio output.
 - [rubato](https://github.com/HEnquist/rubato) (MIT): resampling.
+- [MuScriptor](https://github.com/muscriptor/muscriptor): Rouard, Krause, Roebel, Simon-Gabriel and
+  Défossez; Mirelo and Kyutai with IRCAM
+  ([arXiv:2607.08168](https://arxiv.org/abs/2607.08168)). The token decoding in
+  `src/muscriptor/` follows the upstream code (MIT, © 2026 Kyutai x Mirelo). The weights are
+  CC BY-NC 4.0 and are downloaded only on request, from the ONNX/INT8 conversion by fpp-ableton.
 
 ## License
 

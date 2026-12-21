@@ -41,7 +41,7 @@ impl Job {
     }
 }
 
-fn run(path: &Path, set_stage: &dyn Fn(&str, f32), cancel: &AtomicBool) -> Result<(StemSet, PathBuf)> {
+pub fn run(path: &Path, set_stage: &dyn Fn(&str, f32), cancel: &AtomicBool) -> Result<(StemSet, PathBuf)> {
     set_stage("Hashing input", 0.0);
     let hash: String = store::hash_file(path)?;
     let cache: PathBuf = store::cache_dir(&hash)?;

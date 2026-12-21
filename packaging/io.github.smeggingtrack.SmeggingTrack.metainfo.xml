@@ -21,7 +21,7 @@
       <li>Tab viewer for Guitar Pro 3–8, MusicXML, MuseScore and ASCII tabs with stacked instruments,
         collapsed repeats and automatic page turning that follows playback</li>
       <li>Drum notation as a readable drum grid</li>
-      <li>Optional tab finder using a local language model; downloads only from sources that permit it</li>
+      <li>Optional tab transcription of guitar, bass and drums with the MuScriptor model (separate, non-commercial download)</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.smeggingtrack.SmeggingTrack.desktop</launchable>
@@ -42,7 +42,7 @@
       <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/separating.png</image>
     </screenshot>
     <screenshot>
-      <caption>Audio device and tab finder settings</caption>
+      <caption>Audio device and transcription settings</caption>
       <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/settings.png</image>
     </screenshot>
   </screenshots>
@@ -73,8 +73,8 @@
   <releases>
     <release version="0.4.0" date="2026-12-21">
       <description>
-        <p>Paginated tab pages with stacked instruments and collapsed repeats, local-LLM tab finder,
-          audio device settings, Flatpak packaging.</p>
+        <p>Paginated tab pages with stacked instruments and collapsed repeats, optional MuScriptor
+          tab transcription, audio device settings, Flatpak packaging.</p>
       </description>
     </release>
   </releases>

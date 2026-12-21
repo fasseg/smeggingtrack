@@ -9,7 +9,7 @@ depends=('alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-
 optdepends=('xdg-desktop-portal: native file dialogs'
             'zenity: fallback file dialogs')
 makedepends=('cargo' 'pkgconf' 'clang')
-options=('!lto')
+options=('!lto' '!debug')
 source=("htdemucs_6s.onnx::https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx"
         "smeggingtrack.desktop")
 noextract=('htdemucs_6s.onnx')

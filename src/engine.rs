@@ -39,16 +39,24 @@ pub fn ensure_model(progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Res
         return Ok(dest);
     }
     std::fs::create_dir_all(dest.parent().context("bad model path")?)?;
-    let part: PathBuf = dest.with_extension("onnx.part");
-    download(&part, progress, cancelled).inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })?;
-    std::fs::rename(&part, &dest)?;
+    download_verified(MODEL_URL, MODEL_SHA256, &dest, progress, cancelled)?;
     Ok(dest)
 }
 
-fn download(dest: &Path, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
-    let mut resp = ureq::get(MODEL_URL).header("Accept-Encoding", "identity").call().context("model download")?;
+/// Download `url` to `dest` via a `.part` file, checking its SHA256.
+pub fn download_verified(url: &str, sha256: &str, dest: &Path, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let mut name: std::ffi::OsString = dest.file_name().context("bad download path")?.to_owned();
+    name.push(".part");
+    let part: PathBuf = dest.with_file_name(name);
+    download(url, sha256, &part, progress, cancelled).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    std::fs::rename(&part, dest)?;
+    Ok(())
+}
+
+fn download(url: &str, sha256: &str, dest: &Path, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let mut resp = ureq::get(url).header("Accept-Encoding", "identity").call().with_context(|| format!("download {url}"))?;
     let total: Option<u64> = resp.body().content_length();
     let mut reader = resp.body_mut().as_reader();
     let mut file: std::io::BufWriter<std::fs::File> = std::io::BufWriter::new(std::fs::File::create(dest)?);
@@ -73,11 +81,11 @@ fn download(dest: &Path, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -
         let _ = write!(s, "{b:02x}");
         s
     });
-    anyhow::ensure!(hex == MODEL_SHA256, "model checksum mismatch ({hex})");
+    anyhow::ensure!(hex == sha256, "checksum mismatch for {url} ({hex})");
     Ok(())
 }
 
-fn environment() -> Result<Environment> {
+pub fn environment() -> Result<Environment> {
     static ENV: OnceLock<Environment> = OnceLock::new();
     if let Some(e) = ENV.get() {
         return Ok(e.clone());

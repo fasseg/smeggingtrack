@@ -1,7 +1,6 @@
 //! Format-independent tab model used by the viewer.
 
 pub mod load;
-pub mod search;
 pub mod view;
 
 pub enum TrackKind {

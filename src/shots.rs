@@ -220,7 +220,7 @@ impl Harness {
         };
         raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(PPP);
         self.frames += 1;
-        let out = self.ctx.run_ui(raw, |ui| app.draw(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| app.draw(ui));
         for (id, deltas) in &out.textures_delta.set {
             for d in deltas {
                 let ImageData::Color(img) = &d.image;
@@ -239,6 +239,8 @@ impl Harness {
                 }
             }
         }
+        // epaint asserts that every delta was handled.
+        out.textures_delta.clear();
         self.last = self.ctx.tessellate(out.shapes, out.pixels_per_point);
     }
 
@@ -275,7 +277,7 @@ fn shots() {
     let mut h: Harness = Harness::new();
 
     // 1. Separation in progress (uncached song).
-    let mut app: App = App::create(&h.ctx, AudioSettings::default(), FinderConfig::default(), vec![fresh]);
+    let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![fresh]);
     h.until(&mut app, 120, |a| a.job.as_ref().is_some_and(|j| j.status.lock().unwrap().progress > 0.4));
     h.shot(&mut app, &out.join("separating.png"));
     if let Some(j) = &app.job {
@@ -283,7 +285,7 @@ fn shots() {
     }
 
     // 2. Mixer + guitar tab with playback cursor.
-    let mut app: App = App::create(&h.ctx, AudioSettings::default(), FinderConfig::default(), vec![song, tab]);
+    let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![song, tab]);
     h.until(&mut app, 300, |a| a.track.is_some() && a.tabs.doc.is_some());
     app.mixer.channels[4].mute.store(true, Ordering::Relaxed);
     app.mixer.channels[3].volume.set(0.6);
@@ -298,6 +300,30 @@ fn shots() {
 
     // 4. Audio settings.
     app.tabs.view.tracks = vec![0, 1, 2];
-    app.settings = Some(SettingsDialog::new(&app.audio, &app.finder_cfg));
+    app.settings = Some(SettingsDialog::new(&app.audio, &app.model));
     h.shot(&mut app, &out.join("settings.png"));
+}
+
+/// `SHOTS_DIR=… DEMO_SONG=… cargo test transcription_shots -- --ignored` (needs the MuScriptor model).
+#[test]
+#[ignore]
+fn transcription_shots() {
+    let out: PathBuf = PathBuf::from(std::env::var("SHOTS_DIR").expect("SHOTS_DIR"));
+    let song: PathBuf = PathBuf::from(std::env::var("DEMO_SONG").expect("DEMO_SONG"));
+    std::fs::create_dir_all(&out).unwrap();
+    let mut h: Harness = Harness::new();
+    let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![song]);
+    h.until(&mut app, 300, |a| a.track.is_some());
+    if let Some(d) = &app.song_dir {
+        saved_tabs(d).into_iter().for_each(|p| drop(std::fs::remove_file(p)));
+    }
+    app.tabs = Tabs::default();
+    app.start_transcription();
+    h.until(&mut app, 120, |a| a.transcription.as_ref().is_some_and(|j| j.status.lock().unwrap().progress > 0.3));
+    h.shot(&mut app, &out.join("transcribing.png"));
+    h.until(&mut app, 600, |a| a.transcription.is_none());
+    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.message);
+    h.shot(&mut app, &out.join("transcribed.png"));
+    app.settings = Some(SettingsDialog::new(&app.audio, &app.model));
+    h.shot(&mut app, &out.join("settings-transcription.png"));
 }

@@ -1,14 +1,15 @@
 mod app;
 mod decode;
 mod engine;
-mod finder;
 mod mixer;
+mod muscriptor;
 mod pipeline;
 mod player;
 mod separate;
 mod settings;
 mod store;
 mod tab;
+mod transcribe;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -21,6 +22,13 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         };
         if let Err(e) = pipeline::run_cli(PathBuf::from(input).as_path(), PathBuf::from(out).as_path()) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|a| a == "--transcribe") {
+        if let Err(e) = transcribe::run_cli(&args[2..]) {
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }

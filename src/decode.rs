@@ -78,6 +78,25 @@ fn decode(path: &Path) -> Result<(Vec<Vec<f32>>, u32)> {
     Ok((out, sample_rate))
 }
 
+/// Planar stereo at 44.1 kHz → mono at `fs_out` (channel average).
+pub fn mono_resampled(stereo: &[Vec<f32>; 2], fs_out: u32) -> Result<Vec<f32>> {
+    use rubato::audioadapter::Adapter;
+    use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+    use rubato::{Fft, FixedSync, Resampler};
+
+    let mono: Vec<Vec<f32>> = vec![stereo[0].iter().zip(&stereo[1]).map(|(l, r)| 0.5 * (l + r)).collect()];
+    let frames: usize = mono[0].len();
+    if frames == 0 {
+        return Ok(Vec::new());
+    }
+    let mut rs: Fft<f32> = Fft::<f32>::new(SAMPLE_RATE as usize, fs_out as usize, 1024, 1, FixedSync::Both)?;
+    let input = SequentialSliceOfVecs::new(&mono[..], 1, frames)?;
+    let out = rs.process_all(&input, frames, None)?;
+    let mut res: Vec<f32> = vec![0.0; out.frames()];
+    out.copy_from_channel_to_slice(0, 0, &mut res);
+    Ok(res)
+}
+
 fn resample(planar: [Vec<f32>; 2], fs_in: u32, fs_out: u32) -> Result<[Vec<f32>; 2]> {
     use rubato::audioadapter::Adapter;
     use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
