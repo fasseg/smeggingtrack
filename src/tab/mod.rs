@@ -10,6 +10,7 @@ pub enum TrackKind {
     Drums,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct TabNote {
     /// String index (0 = highest) or GM drum note for drum tracks.
     pub key: u8,
@@ -18,6 +19,7 @@ pub struct TabNote {
     pub dead: bool,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct TabBeat {
     /// Position and length as fraction of the measure (0..1).
     pub pos: f32,

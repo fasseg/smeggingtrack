@@ -1,25 +1,52 @@
 //! Audio settings dialog.
 
+use crate::finder::{self, FinderConfig};
 use crate::player::{self, AudioSettings, StreamInfo};
-use eframe::egui::{self, Color32, ComboBox, Grid, RichText};
+use std::sync::{Arc, Mutex};
+use eframe::egui::{self, Color32, ComboBox, Grid, RichText, TextEdit};
 
 const BUFFER_SIZES: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 
 pub enum Action {
     None,
-    Apply(AudioSettings),
+    Apply(AudioSettings, FinderConfig),
     Close,
+}
+
+type Pending<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
+/// Run a blocking network call off the UI thread.
+fn background<T: Send + 'static>(ctx: &egui::Context, f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Pending<T> {
+    let slot: Pending<T> = Arc::new(Mutex::new(None));
+    let (out, ctx) = (slot.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        *out.lock().unwrap() = Some(f().map_err(|e| format!("{e:#}")));
+        ctx.request_repaint();
+    });
+    slot
 }
 
 pub struct SettingsDialog {
     draft: AudioSettings,
+    finder: FinderConfig,
+    models: Option<Pending<Vec<String>>>,
+    model_list: Vec<String>,
+    test: Option<Pending<String>>,
     hosts: Vec<String>,
     devices: Result<Vec<(String, String)>, String>,
 }
 
 impl SettingsDialog {
-    pub fn new(current: &AudioSettings) -> Self {
-        let mut d: Self = Self { draft: current.clone(), hosts: player::host_names(), devices: Ok(Vec::new()) };
+    pub fn new(current: &AudioSettings, finder: &FinderConfig) -> Self {
+        let mut d: Self = Self {
+            draft: current.clone(),
+            finder: finder.clone(),
+            models: None,
+            model_list: Vec::new(),
+            test: None,
+            hosts: player::host_names(),
+            devices: Ok(Vec::new()),
+        };
         d.refresh_devices();
         d
     }
@@ -31,11 +58,13 @@ impl SettingsDialog {
     pub fn show(&mut self, ctx: &egui::Context, info: Option<&StreamInfo>, error: Option<&str>) -> Action {
         let mut action: Action = Action::None;
         let mut open: bool = true;
-        egui::Window::new("⚙ Audio settings")
+        egui::Window::new("⚙ Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(460.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 Grid::new("audio_settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Audio system");
@@ -115,9 +144,12 @@ impl SettingsDialog {
                 }
 
                 ui.separator();
+                self.finder_section(ui);
+
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Apply").clicked() {
-                        action = Action::Apply(self.draft.clone());
+                        action = Action::Apply(self.draft.clone(), self.finder.clone());
                     }
                     if ui.button("Close").clicked() {
                         action = Action::Close;
@@ -128,5 +160,69 @@ impl SettingsDialog {
             action = Action::Close;
         }
         action
+    }
+
+    fn finder_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Tab finder (local model)").strong());
+        ui.weak("Ranks web results with a local LLM and downloads only from sites whose robots.txt allows it.");
+        if let Some(Some(res)) = self.models.as_ref().map(|p| p.lock().unwrap().take()) {
+            match res {
+                Ok(m) => self.model_list = m,
+                Err(e) => self.model_list = vec![format!("⚠ {e}")],
+            }
+            self.models = None;
+        }
+        Grid::new("finder_settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("LLM endpoint");
+            ui.add(TextEdit::singleline(&mut self.finder.llm_url).desired_width(300.0).hint_text("http://localhost:11434/v1"))
+                .on_hover_text("OpenAI-compatible API: Ollama, llama.cpp server, LM Studio…");
+            ui.end_row();
+
+            ui.label("Model");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.finder.llm_model).desired_width(200.0).hint_text("e.g. qwen3:8b"));
+                let list: Vec<String> = self.model_list.clone();
+                ComboBox::from_id_salt("models").width(24.0).selected_text("").show_ui(ui, |ui| {
+                    for m in list.iter().filter(|m| !m.starts_with('⚠')) {
+                        ui.selectable_value(&mut self.finder.llm_model, m.clone(), m);
+                    }
+                });
+                if ui.button("🔄").on_hover_text("Fetch installed models").clicked() && self.models.is_none() {
+                    let url: String = self.finder.llm_url.clone();
+                    self.models = Some(background(ui.ctx(), move || finder::list_models(&url)));
+                }
+                if self.models.is_some() {
+                    ui.spinner();
+                }
+            });
+            ui.end_row();
+
+            ui.label("Search (SearXNG)");
+            ui.add(TextEdit::singleline(&mut self.finder.search_url).desired_width(300.0).hint_text("http://localhost:8888"))
+                .on_hover_text("Needs `formats: [html, json]` in SearXNG's settings.yml");
+            ui.end_row();
+        });
+        if let Some(err) = self.model_list.iter().find(|m| m.starts_with('⚠')) {
+            ui.colored_label(Color32::LIGHT_RED, err);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Test connection").clicked() {
+                let cfg: FinderConfig = self.finder.clone();
+                self.test = Some(background(ui.ctx(), move || finder::check(&cfg)));
+            }
+            if let Some(t) = &self.test {
+                match &*t.lock().unwrap() {
+                    None => {
+                        ui.spinner();
+                    }
+                    Some(Ok(msg)) => {
+                        ui.colored_label(Color32::LIGHT_GREEN, msg);
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::LIGHT_RED, e);
+                    }
+                }
+            }
+        });
     }
 }

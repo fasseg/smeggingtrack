@@ -1,0 +1,85 @@
+id: io.github.smeggingtrack.SmeggingTrack
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  # libclang for bindgen (pipewire-sys / libspa-sys)
+  - org.freedesktop.Sdk.Extension.llvm23
+command: smeggingtrack
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Audio: PulseAudio protocol (pipewire-pulse) plus native PipeWire
+  - --socket=pulseaudio
+  - --filesystem=xdg-run/pipewire-0
+  # Optional tab finder: talks to a local model server / SearXNG and downloads
+  # tab files from sites whose robots.txt permits it
+  - --share=network
+  # Convenience read access; file dialogs and drag & drop also work via portals
+  - --filesystem=xdg-music:ro
+  - --filesystem=xdg-download:ro
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm23/bin
+  prepend-ld-library-path: /usr/lib/sdk/llvm23/lib
+  env:
+    CARGO_HOME: /run/build/smeggingtrack/cargo
+    LIBCLANG_PATH: /usr/lib/sdk/llvm23/lib
+    # ort-sys finds the pre-extracted ONNX Runtime here instead of downloading
+    ORT_CACHE_DIR: /run/build/smeggingtrack/ort-cache
+    # Packaged model location, baked in at compile time
+    SMEGGINGTRACK_DATADIR: /app/share
+
+modules:
+  - name: smeggingtrack
+    buildsystem: simple
+    build-commands:
+      # ort-sys expects <cache>/dfbin/<target>/<sha256 of archive>/libonnxruntime.a.
+      # The archive is a raw LZMA2 tar (64 MiB dictionary).
+      - |
+        set -e
+        target="${FLATPAK_ARCH}-unknown-linux-gnu"
+        hash="$(sha256sum onnxruntime.tar.lzma2 | cut -d' ' -f1)"
+        dir="$ORT_CACHE_DIR/dfbin/$target/$hash"
+        mkdir -p "$dir"
+        xz --format=raw --lzma2=dict=64MiB -dc onnxruntime.tar.lzma2 | tar -x -C "$dir"
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/smeggingtrack /app/bin/smeggingtrack
+      - install -Dm644 htdemucs_6s.onnx /app/share/smeggingtrack/htdemucs_6s.onnx
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.desktop /app/share/applications/${FLATPAK_ID}.desktop
+      - install -Dm644 packaging/${FLATPAK_ID}.metainfo.xml /app/share/metainfo/${FLATPAK_ID}.metainfo.xml
+      - install -Dm644 packaging/${FLATPAK_ID}.svg /app/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - build-dir
+          - .flatpak-builder
+          - repo
+          - packaging/arch/src
+          - packaging/arch/pkg
+          - packaging/arch/htdemucs_6s.onnx
+      - cargo-sources.json
+      # Prebuilt ONNX Runtime 1.31.0 as pinned by ort-sys 2.0.0-rc.15 (build/download/dist.tsv)
+      - type: file
+        url: https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/x86_64-unknown-linux-gnu.tar.lzma2
+        sha256: 02aac0d3b4927026292088986d7a377c657c88761b1c068be217a67b35447678
+        dest-filename: onnxruntime.tar.lzma2
+        only-arches:
+          - x86_64
+      - type: file
+        url: https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/aarch64-unknown-linux-gnu.tar.lzma2
+        sha256: 380c1b63eedf5671e7b39e4aa0f6c377ecc351c3a7b01ae708a707e73fb54709
+        dest-filename: onnxruntime.tar.lzma2
+        only-arches:
+          - aarch64
+      # HT-Demucs 6-stem ONNX model (MIT)
+      - type: file
+        url: https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx
+        sha256: 48f8e84945579f8ab340e083339e9221e03785dbe733a52c388200b6d3ca779a
+        dest-filename: htdemucs_6s.onnx

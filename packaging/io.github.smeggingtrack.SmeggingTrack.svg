@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2f3a"/>
+      <stop offset="1" stop-color="#171a21"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)"/>
+  <!-- six stems as waveform bars -->
+  <g stroke-linecap="round" stroke-width="6">
+    <path d="M26 30 V42 M36 26 V46 M46 32 V40" stroke="#e06c5a"/>
+    <path d="M26 54 V62 M36 50 V66 M46 55 V61" stroke="#e6a23c"/>
+    <path d="M26 76 V84 M36 72 V88 M46 77 V83" stroke="#5aa9e6"/>
+    <path d="M26 96 V100 M36 93 V103 M46 95 V101" stroke="#7bc96f"/>
+  </g>
+  <!-- tab staff with fret numbers -->
+  <g stroke="#c9ced8" stroke-width="2.5" opacity="0.9">
+    <path d="M60 36 H108 M60 50 H108 M60 64 H108 M60 78 H108 M60 92 H108"/>
+    <path d="M60 32 V96" stroke-width="3"/>
+  </g>
+  <g font-family="DejaVu Sans Mono, monospace" font-weight="bold" font-size="13" text-anchor="middle" fill="#ffffff">
+    <rect x="71" y="56" width="12" height="16" rx="3" fill="#171a21"/>
+    <text x="77" y="69">5</text>
+    <rect x="89" y="42" width="12" height="16" rx="3" fill="#171a21"/>
+    <text x="95" y="55">7</text>
+    <rect x="89" y="70" width="12" height="16" rx="3" fill="#171a21"/>
+    <text x="95" y="83">0</text>
+  </g>
+</svg>

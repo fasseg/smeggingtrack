@@ -1,6 +1,6 @@
 # Maintainer: you
 pkgname=smeggingtrack
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Backing track creator: split songs into stems (HT-Demucs 6s) and mix them"
 arch=('x86_64')
@@ -32,4 +32,11 @@ package() {
   install -Dm755 "$srcdir/target/release/smeggingtrack" "$pkgdir/usr/bin/smeggingtrack"
   install -Dm644 "$srcdir/htdemucs_6s.onnx" "$pkgdir/usr/share/smeggingtrack/htdemucs_6s.onnx"
   install -Dm644 "$srcdir/smeggingtrack.desktop" "$pkgdir/usr/share/applications/smeggingtrack.desktop"
+  install -Dm644 "$_srcroot/packaging/io.github.smeggingtrack.SmeggingTrack.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/smeggingtrack.svg"
+  # Shared metainfo; point its launchable at the Arch desktop file name.
+  sed 's/io\.github\.smeggingtrack\.SmeggingTrack\.desktop/smeggingtrack.desktop/' \
+    "$_srcroot/packaging/io.github.smeggingtrack.SmeggingTrack.metainfo.xml" |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/metainfo/io.github.smeggingtrack.SmeggingTrack.metainfo.xml"
+  install -Dm644 "$_srcroot/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

@@ -15,7 +15,11 @@ use std::sync::OnceLock;
 const MODEL_FILE: &str = "htdemucs_6s.onnx";
 const MODEL_URL: &str = "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx";
 const MODEL_SHA256: &str = "48f8e84945579f8ab340e083339e9221e03785dbe733a52c388200b6d3ca779a";
-const SYSTEM_MODEL: &str = "/usr/share/smeggingtrack/htdemucs_6s.onnx";
+/// Packaged model dir; Flatpak builds set SMEGGINGTRACK_DATADIR=/app/share.
+const DATA_DIR: &str = match option_env!("SMEGGINGTRACK_DATADIR") {
+    Some(d) => d,
+    None => "/usr/share",
+};
 
 fn user_model_path() -> Result<PathBuf> {
     Ok(dirs::data_dir().context("no data dir")?.join("smeggingtrack").join(MODEL_FILE))
@@ -26,9 +30,9 @@ pub fn ensure_model(progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Res
     if let Some(p) = std::env::var_os("SMEGGINGTRACK_MODEL").map(PathBuf::from) {
         return Ok(p);
     }
-    let system: &Path = Path::new(SYSTEM_MODEL);
+    let system: PathBuf = Path::new(DATA_DIR).join("smeggingtrack").join(MODEL_FILE);
     if system.is_file() {
-        return Ok(system.to_path_buf());
+        return Ok(system);
     }
     let dest: PathBuf = user_model_path()?;
     if dest.is_file() {

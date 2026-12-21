@@ -2,18 +2,20 @@ use crate::mixer::{Mixer, StemSet, SAMPLE_RATE, STEM_NAMES};
 use crate::pipeline::{Job, Status};
 use crate::player::{AudioSettings, Player};
 use crate::settings::{Action, SettingsDialog};
+use crate::finder::{CandidateStatus, FinderConfig, FinderJob, FinderStatus};
 use crate::store;
 use crate::tab::load::{is_tab_file, TAB_EXT};
 use crate::tab::search::{query_for, SITES};
 use crate::tab::view::TabView;
 use crate::tab::{TabDoc, TrackKind};
 use crate::{decode, tab};
-use eframe::egui::{self, Button, Color32, ComboBox, DragValue, Grid, ProgressBar, RichText, Slider, TextEdit};
+use eframe::egui::{self, Button, Color32, DragValue, ProgressBar, RichText, Slider, TextEdit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 const AUDIO_KEY: &str = "audio_settings";
+const FINDER_KEY: &str = "finder_settings";
 const AUDIO_EXT: [&str; 3] = ["wav", "mp3", "flac"];
 
 pub struct App {
@@ -28,6 +30,18 @@ pub struct App {
     /// Per-song cache dir (stems, saved tab, offset).
     song_dir: Option<PathBuf>,
     tabs: Tabs,
+    show_mixer: bool,
+    ctx: egui::Context,
+    finder_cfg: FinderConfig,
+    finder: Option<FinderJob>,
+    finder_window: bool,
+    /// Finder result already applied for the current song.
+    finder_applied: bool,
+}
+
+enum FinderAction {
+    Open(String),
+    Use(PathBuf),
 }
 
 #[derive(Default)]
@@ -41,9 +55,15 @@ struct Tabs {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let audio: AudioSettings =
             cc.storage.and_then(|s| eframe::get_value(s, AUDIO_KEY)).unwrap_or_default();
+        let finder: FinderConfig = cc.storage.and_then(|s| eframe::get_value(s, FINDER_KEY)).unwrap_or_default();
+        Self::create(&cc.egui_ctx, audio, finder, files)
+    }
+
+    /// Songs and tab files are routed by extension.
+    pub fn create(ctx: &egui::Context, audio: AudioSettings, finder_cfg: FinderConfig, files: Vec<PathBuf>) -> Self {
         let mixer: Arc<Mixer> = Arc::new(Mixer::new());
         let player: Result<Player, String> = Player::start(mixer.clone(), &audio).map_err(|e| format!("{e:#}"));
         let mut app: Self = Self {
@@ -57,9 +77,19 @@ impl App {
             message: None,
             song_dir: None,
             tabs: Tabs::default(),
+            show_mixer: true,
+            ctx: ctx.clone(),
+            finder_cfg,
+            finder: None,
+            finder_window: false,
+            finder_applied: false,
         };
-        if let Some(p) = initial {
-            app.open(p, &cc.egui_ctx);
+        let (tabs, songs): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_tab_file(p));
+        if let Some(p) = songs.into_iter().last() {
+            app.open(p, ctx);
+        }
+        if let Some(p) = tabs.last() {
+            app.open_tab(p);
         }
         app
     }
@@ -87,6 +117,10 @@ impl App {
         self.song_dir = None;
         self.message = None;
         self.tabs = Tabs { query: query_for(&path, decode::read_tags(&path)), ..Tabs::default() };
+        if let Some(f) = self.finder.take() {
+            f.cancel.store(true, Ordering::Relaxed);
+        }
+        self.finder_applied = false;
         self.job = Some(Job::spawn(path, ctx.clone()));
     }
 
@@ -102,13 +136,12 @@ impl App {
     }
 
     fn set_tab(&mut self, doc: TabDoc, path: &Path) {
-        // Default to the first stringed track.
-        let track: usize = match &doc {
-            TabDoc::Score(s) => s.tracks.iter().position(|t| matches!(t.kind, TrackKind::Strings(_))).unwrap_or(0),
-            TabDoc::Text(_) => 0,
+        let tracks: Vec<usize> = match &doc {
+            TabDoc::Score(s) => crate::tab::view::default_tracks(s),
+            TabDoc::Text(_) => Vec::new(),
         };
         let offset: f32 = self.load_offset();
-        self.tabs.view = TabView::new(track, offset);
+        self.tabs.view = TabView::new(tracks, offset);
         self.tabs.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.tabs.doc = Some(doc);
     }
@@ -155,6 +188,104 @@ impl App {
         }
     }
 
+    fn start_finder(&mut self) {
+        let q: String = self.tabs.query.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        if let Some(f) = self.finder.take() {
+            f.cancel.store(true, Ordering::Relaxed);
+        }
+        let parts: Vec<String> = ["guitar", "bass", "drums"].map(String::from).to_vec();
+        self.finder = Some(FinderJob::spawn(self.finder_cfg.clone(), q, parts, self.ctx.clone()));
+        self.finder_applied = false;
+        self.finder_window = true;
+    }
+
+    /// Load the finder's pick once, unless the user already has a tab.
+    fn poll_finder(&mut self) {
+        let Some(f) = &self.finder else { return };
+        let chosen: Option<PathBuf> = {
+            let st: MutexGuard<'_, FinderStatus> = f.status.lock().unwrap();
+            if st.done { st.chosen.clone() } else { None }
+        };
+        if let Some(p) = chosen
+            && !self.finder_applied
+        {
+            self.finder_applied = true;
+            if self.tabs.doc.is_none() {
+                self.open_tab(&p);
+                self.message = Some((format!("Tab finder loaded {}", p.file_name().unwrap_or_default().to_string_lossy()), false));
+            }
+        }
+    }
+
+    fn finder_window(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.finder else { return };
+        let mut open: bool = self.finder_window;
+        let mut action: Option<FinderAction> = None;
+        egui::Window::new("💡 Tab finder").open(&mut open).default_width(620.0).show(ctx, |ui| {
+            let st: MutexGuard<'_, FinderStatus> = f.status.lock().unwrap();
+            ui.horizontal(|ui| {
+                if !st.done {
+                    ui.spinner();
+                }
+                ui.label(&st.stage);
+            });
+            if let Some(e) = &st.error {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                for c in &st.candidates {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add(ProgressBar::new(c.score.clamp(0.0, 1.0)).desired_width(46.0).text(format!("{:.2}", c.score)));
+                        ui.label(RichText::new(&c.title).strong());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(&c.domain);
+                        if !c.instrument.is_empty() {
+                            ui.label(format!("· {}", c.instrument));
+                        }
+                        if !c.format.is_empty() {
+                            ui.label(format!("· {}", c.format));
+                        }
+                        let (text, color): (String, Color32) = match &c.status {
+                            CandidateStatus::Pending => ("pending".into(), ui.visuals().weak_text_color()),
+                            CandidateStatus::Downloaded(_) => ("✔ downloaded".into(), Color32::LIGHT_GREEN),
+                            CandidateStatus::BrowserOnly(why) => (format!("🌐 browser only: {why}"), Color32::YELLOW),
+                            CandidateStatus::Failed(why) => (format!("✖ {why}"), Color32::LIGHT_RED),
+                        };
+                        ui.colored_label(color, text);
+                    });
+                    if !c.reason.is_empty() {
+                        ui.small(&c.reason);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Open in browser").clicked() {
+                            action = Some(FinderAction::Open(c.url.clone()));
+                        }
+                        if let CandidateStatus::Downloaded(p) = &c.status
+                            && ui.small_button("Use this tab").clicked()
+                        {
+                            action = Some(FinderAction::Use(p.clone()));
+                        }
+                    });
+                }
+            });
+        });
+        self.finder_window = open;
+        match action {
+            Some(FinderAction::Open(url)) => {
+                if let Err(e) = open::that_detached(&url) {
+                    self.message = Some((format!("Cannot open browser: {e}"), true));
+                }
+            }
+            Some(FinderAction::Use(p)) => self.open_tab(&p),
+            None => {}
+        }
+    }
+
     fn pick_tab(&mut self) {
         if let Some(p) = rfd::FileDialog::new().add_filter("Tabs", &TAB_EXT).pick_file() {
             self.open_tab(&p);
@@ -179,6 +310,9 @@ impl App {
                         self.save_offset();
                     } else if self.tabs.doc.is_none() {
                         self.restore_tab();
+                    }
+                    if self.tabs.doc.is_none() && self.finder.is_none() && !self.finder_cfg.llm_model.trim().is_empty() {
+                        self.start_finder();
                     }
                 }
                 Err(e) if e.to_string() == "cancelled" => {}
@@ -220,30 +354,27 @@ impl App {
         p.store(!p.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    fn transport(&mut self, ui: &mut egui::Ui, set: &StemSet) {
+    fn transport(&mut self, ui: &mut egui::Ui, input: &Path, set: &StemSet) {
         let playing: bool = self.mixer.playing.load(Ordering::Relaxed);
         let duration: f64 = set.duration_secs();
+        let now: f64 = self.mixer.position_frames() as f64 / f64::from(SAMPLE_RATE);
         ui.horizontal(|ui| {
-            if ui.add(Button::new(if playing { "⏸ Pause" } else { "▶ Play" }).min_size(egui::vec2(80.0, 28.0))).clicked() {
+            ui.label(RichText::new(stem_of(input)).strong().size(15.0));
+            ui.separator();
+            if ui.add(Button::new(if playing { "⏸" } else { "▶" }).min_size(egui::vec2(34.0, 26.0))).on_hover_text("Play/pause (Space)").clicked() {
                 self.toggle_play();
             }
-            if ui.add(Button::new("⏹ Stop").min_size(egui::vec2(70.0, 28.0))).clicked() {
+            if ui.add(Button::new("⏹").min_size(egui::vec2(34.0, 26.0))).on_hover_text("Stop").clicked() {
                 self.mixer.playing.store(false, Ordering::Relaxed);
                 self.mixer.seek_frames(0);
             }
             let mut looping: bool = self.mixer.looping.load(Ordering::Relaxed);
-            if ui.checkbox(&mut looping, "Loop").changed() {
+            if ui.toggle_value(&mut looping, "🔁").on_hover_text("Loop").changed() {
                 self.mixer.looping.store(looping, Ordering::Relaxed);
             }
-            let mut master: f32 = self.mixer.master.get();
-            if ui.add(Slider::new(&mut master, 0.0..=1.5).text("Master")).changed() {
-                self.mixer.master.set(master);
-            }
-        });
-        ui.horizontal(|ui| {
-            let now: f64 = self.mixer.position_frames() as f64 / f64::from(SAMPLE_RATE);
-            ui.label(format!("{} / {}", fmt_time(now), fmt_time(duration)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(100.0);
+            ui.label(RichText::new(format!("{} / {}", fmt_time(now), fmt_time(duration))).monospace());
+            let right_w: f32 = 260.0;
+            ui.spacing_mut().slider_width = (ui.available_width() - right_w).max(120.0);
             let r: egui::Response = ui.add(Slider::new(&mut self.seek_pos, 0.0..=duration).show_value(false));
             if r.dragged() {
                 // keep user value while dragging
@@ -252,70 +383,85 @@ impl App {
             } else {
                 self.seek_pos = now;
             }
+            ui.spacing_mut().slider_width = 90.0;
+            let mut master: f32 = self.mixer.master.get();
+            if ui.add(Slider::new(&mut master, 0.0..=1.5).text("Master").show_value(false)).changed() {
+                self.mixer.master.set(master);
+            }
+            ui.toggle_value(&mut self.show_mixer, "🔊 Mixer");
         });
     }
 
-    fn stem_grid(&self, ui: &mut egui::Ui) {
-        Grid::new("stems").num_columns(4).spacing([16.0, 10.0]).striped(true).show(ui, |ui| {
+    /// Compact one-row channel strip.
+    fn mixer_strip(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // Six strips + preset menu in one row.
+            ui.spacing_mut().slider_width = ((ui.available_width() - 90.0) / 6.0 - 130.0).clamp(30.0, 140.0);
             for (name, ch) in STEM_NAMES.iter().zip(self.mixer.channels.iter()) {
-                ui.label(RichText::new(capitalize(name)).strong().size(16.0));
-                let mut mute: bool = ch.mute.load(Ordering::Relaxed);
-                let mute_btn: Button<'_> =
-                    Button::new("M").selected(mute).fill(if mute { Color32::from_rgb(170, 60, 60) } else { Color32::TRANSPARENT });
-                if ui.add(mute_btn.min_size(egui::vec2(32.0, 24.0))).on_hover_text("Mute").clicked() {
-                    mute = !mute;
-                    ch.mute.store(mute, Ordering::Relaxed);
-                }
-                let mut solo: bool = ch.solo.load(Ordering::Relaxed);
-                let solo_btn: Button<'_> =
-                    Button::new("S").selected(solo).fill(if solo { Color32::from_rgb(200, 160, 40) } else { Color32::TRANSPARENT });
-                if ui.add(solo_btn.min_size(egui::vec2(32.0, 24.0))).on_hover_text("Solo").clicked() {
-                    solo = !solo;
-                    ch.solo.store(solo, Ordering::Relaxed);
-                }
-                let mut vol: f32 = ch.volume.get();
-                if ui.add(Slider::new(&mut vol, 0.0..=1.5).text("Vol")).changed() {
-                    ch.volume.set(vol);
-                }
-                ui.end_row();
+                egui::Frame::group(ui.style()).inner_margin(4.0).show(ui, |ui| {
+                    ui.label(RichText::new(capitalize(name)).strong());
+                    let mut mute: bool = ch.mute.load(Ordering::Relaxed);
+                    let mute_btn: Button<'_> =
+                        Button::new("M").selected(mute).fill(if mute { Color32::from_rgb(170, 60, 60) } else { Color32::TRANSPARENT });
+                    if ui.add(mute_btn.min_size(egui::vec2(22.0, 20.0))).on_hover_text("Mute").clicked() {
+                        mute = !mute;
+                        ch.mute.store(mute, Ordering::Relaxed);
+                    }
+                    let mut solo: bool = ch.solo.load(Ordering::Relaxed);
+                    let solo_btn: Button<'_> =
+                        Button::new("S").selected(solo).fill(if solo { Color32::from_rgb(200, 160, 40) } else { Color32::TRANSPARENT });
+                    if ui.add(solo_btn.min_size(egui::vec2(22.0, 20.0))).on_hover_text("Solo").clicked() {
+                        solo = !solo;
+                        ch.solo.store(solo, Ordering::Relaxed);
+                    }
+                    let mut vol: f32 = ch.volume.get();
+                    if ui.add(Slider::new(&mut vol, 0.0..=1.5).show_value(false)).on_hover_text(format!("{:.0}%", vol * 100.0)).changed() {
+                        ch.volume.set(vol);
+                    }
+                });
             }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Quick:");
-            if ui.button("Full mix").clicked() {
-                self.reset_channels();
-            }
-            for (i, name) in STEM_NAMES.iter().enumerate() {
-                if ui.button(format!("No {name}")).clicked() {
+            ui.menu_button("Preset", |ui| {
+                if ui.selectable_label(false, "Full mix").clicked() {
                     self.reset_channels();
-                    self.mixer.channels[i].mute.store(true, Ordering::Relaxed);
                 }
-            }
+                for (i, name) in STEM_NAMES.iter().enumerate() {
+                    if ui.selectable_label(false, format!("No {name}")).clicked() {
+                        self.reset_channels();
+                        self.mixer.channels[i].mute.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
         });
     }
 
-    fn tabs_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("🔎 Find tabs:");
-            ui.add(TextEdit::singleline(&mut self.tabs.query).desired_width(240.0).hint_text("Artist Title"));
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("🔎 Tabs:");
+            ui.add(TextEdit::singleline(&mut self.tabs.query).desired_width(220.0).hint_text("Artist Title"));
             let q: String = self.tabs.query.trim().to_owned();
             for site in &SITES {
-                if ui.add_enabled(!q.is_empty(), Button::new(site.label)).on_hover_text("Opens in your browser").clicked()
+                if ui.add_enabled(!q.is_empty(), Button::new(site.label).small()).on_hover_text("Opens in your browser").clicked()
                     && let Err(e) = open::that_detached((site.url)(&q))
                 {
                     self.message = Some((format!("Cannot open browser: {e}"), true));
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            if ui.button("📄 Load tab file…").on_hover_text("Guitar Pro, MusicXML, MuseScore or text tab").clicked() {
-                self.pick_tab();
+            let configured: bool = !self.finder_cfg.llm_model.trim().is_empty();
+            let finder_btn = ui
+                .add_enabled(configured && !q.is_empty(), Button::new("💡 Find with local model").small())
+                .on_hover_text("Search, rank with your local LLM and download from permitted sources")
+                .on_disabled_hover_text("Configure a local model in ⚙ Settings");
+            if finder_btn.clicked() {
+                self.start_finder();
+            }
+            if self.finder.is_some() && ui.small_button("Results").clicked() {
+                self.finder_window = true;
             }
             if self.tabs.doc.is_none() {
-                ui.weak("…or drop one onto the window.");
+                ui.weak("…or drop a tab file here.");
                 return;
             }
+            ui.separator();
             ui.label(RichText::new(&self.tabs.name).strong());
             if let Some(TabDoc::Score(s)) = &self.tabs.doc {
                 let meta: String = [s.artist.trim(), s.title.trim()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<&str>>().join(" – ");
@@ -323,21 +469,25 @@ impl App {
                     ui.weak(meta);
                 }
                 let view: &mut TabView = &mut self.tabs.view;
-                let label = |i: usize| -> String {
-                    s.tracks.get(i).map_or_else(String::new, |t| {
-                        let icon: &str = if matches!(t.kind, TrackKind::Drums) { "🥁" } else { "🎸" };
-                        format!("{icon} {}", t.name)
-                    })
-                };
-                ComboBox::from_id_salt("tab_track").width(200.0).selected_text(label(view.track)).show_ui(ui, |ui| {
-                    for i in 0..s.tracks.len() {
-                        ui.selectable_value(&mut view.track, i, label(i));
+                ui.menu_button(format!("Parts ({})", view.tracks.len()), |ui| {
+                    for (i, t) in s.tracks.iter().enumerate() {
+                        let kind: &str = if matches!(t.kind, TrackKind::Drums) { " (drums)" } else { "" };
+                        let mut on: bool = view.tracks.contains(&i);
+                        if ui.checkbox(&mut on, format!("{}{kind}", t.name)).changed() {
+                            if on {
+                                view.tracks.push(i);
+                                view.tracks.sort_unstable();
+                            } else {
+                                view.tracks.retain(|x| *x != i);
+                            }
+                        }
                     }
                 });
+                ui.checkbox(&mut view.collapse, "Collapse repeats");
                 ui.checkbox(&mut view.follow, "Follow");
                 let r: egui::Response = ui
-                    .add(DragValue::new(&mut view.offset).speed(0.02).range(-60.0..=60.0).suffix(" s").fixed_decimals(2))
-                    .on_hover_text("Tab offset: shift if the tab starts earlier/later than the recording");
+                    .add(DragValue::new(&mut view.offset).speed(0.02).range(-60.0..=60.0).suffix(" s").fixed_decimals(2).prefix("Offset "))
+                    .on_hover_text("Shift if the tab starts earlier/later than the recording");
                 if r.changed() {
                     self.save_offset();
                 }
@@ -350,12 +500,6 @@ impl App {
                 }
             }
         });
-        if let Some(doc) = &self.tabs.doc {
-            ui.separator();
-            let secs: f64 = self.mixer.position_frames() as f64 / f64::from(SAMPLE_RATE);
-            let playing: bool = self.mixer.playing.load(Ordering::Relaxed);
-            self.tabs.view.show(ui, doc, secs, playing);
-        }
     }
 
     fn reset_channels(&self) {
@@ -370,11 +514,39 @@ impl App {
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, AUDIO_KEY, &self.audio);
+        eframe::set_value(storage, FINDER_KEY, &self.finder_cfg);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // Consume before widgets see them; a focused button would treat Space as a click.
+        let key = |k: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if key(egui::Key::Space) && self.track.is_some() {
+            self.toggle_play();
+        }
+        if self.tabs.doc.is_some() {
+            if key(egui::Key::PageDown) || key(egui::Key::ArrowRight) {
+                self.tabs.view.turn(1);
+            }
+            if key(egui::Key::PageUp) || key(egui::Key::ArrowLeft) {
+                self.tabs.view.turn(-1);
+            }
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx: egui::Context = ui.ctx().clone();
         self.poll_job();
+        self.poll_finder();
+        self.finder_window(&ctx);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for p in dropped {
@@ -384,14 +556,15 @@ impl eframe::App for App {
                 self.open(p, &ctx);
             }
         }
-        if self.track.is_some() && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-            self.toggle_play();
-        }
+        self.handle_keys(&ctx);
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("📂 Open…").clicked() {
+                if ui.button("📂 Open song…").clicked() {
                     self.pick_file(&ctx);
+                }
+                if ui.button("📄 Load tab…").clicked() {
+                    self.pick_tab();
                 }
                 let has_track: bool = self.track.is_some();
                 if ui.add_enabled(has_track, Button::new("💾 Export backing track…")).clicked() {
@@ -400,12 +573,9 @@ impl eframe::App for App {
                 if ui.add_enabled(has_track, Button::new("📁 Export stems…")).clicked() {
                     self.export_stems();
                 }
-                if ui.button("📄 Load tab…").clicked() {
-                    self.pick_tab();
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⚙ Settings").clicked() && self.settings.is_none() {
-                        self.settings = Some(SettingsDialog::new(&self.audio));
+                        self.settings = Some(SettingsDialog::new(&self.audio, &self.finder_cfg));
                     }
                 });
             });
@@ -416,51 +586,71 @@ impl eframe::App for App {
             let info = self.player.as_ref().ok().map(|p| &p.info);
             match dlg.show(&ctx, info, audio_err.as_deref()) {
                 Action::None => {}
-                Action::Apply(a) => self.apply_audio(a),
+                Action::Apply(a, f) => {
+                    if a != self.audio || self.player.is_err() {
+                        self.apply_audio(a);
+                    }
+                    self.finder_cfg = f;
+                }
                 Action::Close => self.settings = None,
             }
         }
 
-        egui::Panel::bottom("status").show(ui, |ui| match (&self.message, &audio_err) {
-            (Some((m, err)), _) => {
-                ui.colored_label(if *err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }, m);
-            }
-            (None, Some(e)) => {
+        egui::Panel::bottom("status").show(ui, |ui| {
+            if let Some(e) = &audio_err {
                 ui.colored_label(Color32::LIGHT_RED, format!("Audio output problem: {e} (check ⚙ Settings)"));
             }
-            (None, None) => {
-                ui.label("Drop a song (WAV/MP3/FLAC) or a tab (GP/MusicXML/MuseScore/TXT) anywhere. Space = play/pause.");
+            if let Some((m, err)) = &self.message {
+                ui.colored_label(if *err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }, m);
+            } else if audio_err.is_none() {
+                ui.label("Drop a song (WAV/MP3/FLAC) or a tab (GP/MusicXML/MuseScore/TXT) anywhere. Space = play/pause, PgUp/PgDn = turn page.");
             }
         });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(job) = &self.job {
-                let (stage, progress): (String, f32) = {
-                    let s: MutexGuard<'_, Status> = job.status.lock().unwrap();
-                    (s.stage.clone(), s.progress)
-                };
-                ui.heading(stem_of(&job.input));
-                ui.add_space(8.0);
-                ui.label(stage);
+        if let Some(job) = &self.job {
+            let (stage, progress): (String, f32) = {
+                let s: MutexGuard<'_, Status> = job.status.lock().unwrap();
+                (s.stage.clone(), s.progress)
+            };
+            let cancel: Arc<std::sync::atomic::AtomicBool> = job.cancel.clone();
+            let title: String = stem_of(&job.input);
+            egui::Panel::top("progress").show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong().size(15.0));
+                    ui.label(stage);
                     ui.add(ProgressBar::new(progress).show_percentage().animate(true).desired_width(ui.available_width() - 80.0));
                     if ui.button("Cancel").clicked() {
-                        job.cancel.store(true, Ordering::Relaxed);
+                        cancel.store(true, Ordering::Relaxed);
                     }
                 });
-            } else if let Some((input, set)) = self.track.clone() {
-                ui.heading(stem_of(&input));
-                ui.add_space(8.0);
-                self.transport(ui, &set);
-                egui::CollapsingHeader::new("🎚 Mixer").default_open(true).show(ui, |ui| self.stem_grid(ui));
-            } else if self.tabs.doc.is_none() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Open or drop an audio file to split it into stems").size(18.0));
-                });
-                return;
+            });
+        } else if let Some((input, set)) = self.track.clone() {
+            egui::Panel::top("transport").show(ui, |ui| self.transport(ui, &input, &set));
+            if self.show_mixer {
+                egui::Panel::top("mixer").show(ui, |ui| self.mixer_strip(ui));
             }
-            ui.separator();
-            self.tabs_section(ui);
+        }
+
+        let busy: bool = self.job.is_some() || self.track.is_some() || self.tabs.doc.is_some();
+        if busy {
+            egui::Panel::top("tabbar").show(ui, |ui| self.tab_bar(ui));
+        }
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(doc) = &self.tabs.doc {
+                let secs: f64 = self.mixer.position_frames() as f64 / f64::from(SAMPLE_RATE);
+                let playing: bool = self.mixer.playing.load(Ordering::Relaxed);
+                self.tabs.view.show(ui, doc, secs, playing);
+            } else {
+                ui.centered_and_justified(|ui| {
+                    let hint: &str = if busy {
+                        "Load or drop a tab file (Guitar Pro, MusicXML, MuseScore, text) to see the notation here."
+                    } else {
+                        "Open or drop an audio file to split it into stems."
+                    };
+                    ui.label(RichText::new(hint).size(17.0));
+                });
+            }
         });
 
         if self.mixer.playing.load(Ordering::Relaxed) {
@@ -468,6 +658,10 @@ impl eframe::App for App {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shots.rs"]
+mod shots;
 
 fn saved_tabs(dir: &Path) -> Vec<PathBuf> {
     TAB_EXT.iter().map(|e| dir.join(format!("tab.{e}"))).filter(|p| p.is_file()).collect()

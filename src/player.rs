@@ -157,16 +157,20 @@ fn render<T: SizedSample + FromSample<f32>>(mixer: &Mixer, data: &mut [T], chann
     let start: u64 = mixer.pos_fp.load(Ordering::Relaxed);
     let mut pos: u64 = start;
 
+    let mut ended: bool = false;
     for frame in data.chunks_mut(channels) {
-        if pos >= end_fp {
+        if !ended && pos >= end_fp {
             if looping {
                 pos = 0;
             } else {
                 mixer.playing.store(false, Ordering::Relaxed);
                 pos = 0;
-                frame.iter_mut().for_each(|d| *d = T::from_sample(0.0f32));
-                continue;
+                ended = true;
             }
+        }
+        if ended {
+            frame.iter_mut().for_each(|d| *d = T::from_sample(0.0f32));
+            continue;
         }
         let i: usize = (pos >> 32) as usize;
         let t: f32 = (pos & 0xFFFF_FFFF) as f32 / 4_294_967_296.0;

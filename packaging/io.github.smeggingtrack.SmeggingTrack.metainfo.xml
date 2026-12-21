@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.smeggingtrack.SmeggingTrack</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>SmeggingTrack</name>
+  <summary>Split songs into stems, build backing tracks and read tabs</summary>
+  <developer id="io.github.smeggingtrack">
+    <name>SmeggingTrack contributors</name>
+  </developer>
+  <description>
+    <p>
+      SmeggingTrack separates a song into six stems – drums, bass, vocals, guitar, piano and other – using the
+      HT-Demucs neural network, running locally on your CPU. Mute, solo or rebalance any stem to practice along,
+      and export the result as a backing track.
+    </p>
+    <ul>
+      <li>Six-stem separation of WAV, MP3 and FLAC files, cached per song</li>
+      <li>Mixer with mute, solo and volume per stem; export backing track or individual stems</li>
+      <li>Output device selection for PipeWire, PulseAudio and ALSA</li>
+      <li>Tab viewer for Guitar Pro 3–8, MusicXML, MuseScore and ASCII tabs with stacked instruments,
+        collapsed repeats and automatic page turning that follows playback</li>
+      <li>Drum notation as a readable drum grid</li>
+      <li>Optional tab finder using a local language model; downloads only from sources that permit it</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.smeggingtrack.SmeggingTrack.desktop</launchable>
+  <icon type="stock">io.github.smeggingtrack.SmeggingTrack</icon>
+  <url type="homepage">https://github.com/OWNER/smeggingtrack</url>
+  <url type="bugtracker">https://github.com/OWNER/smeggingtrack/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Mixer and stacked tab notation</caption>
+      <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/main.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Drum notation</caption>
+      <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/drums.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Stem separation in progress</caption>
+      <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/separating.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Audio device and tab finder settings</caption>
+      <image>https://raw.githubusercontent.com/OWNER/smeggingtrack/main/docs/screenshots/settings.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Music</category>
+  </categories>
+  <keywords>
+    <keyword>stems</keyword>
+    <keyword>karaoke</keyword>
+    <keyword>backing track</keyword>
+    <keyword>tab</keyword>
+    <keyword>guitar</keyword>
+    <keyword>drums</keyword>
+  </keywords>
+  <provides>
+    <binary>smeggingtrack</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.4.0" date="2026-12-21">
+      <description>
+        <p>Paginated tab pages with stacked instruments and collapsed repeats, local-LLM tab finder,
+          audio device settings, Flatpak packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>
