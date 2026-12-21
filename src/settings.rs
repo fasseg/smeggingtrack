@@ -1,14 +1,18 @@
 //! Settings dialog: audio output and the optional MuScriptor transcription model.
 
+use crate::muscriptor::model::Decoding;
 use crate::muscriptor::{self, Size};
+use crate::transcribe::Source;
 use crate::player::{self, AudioSettings, StreamInfo};
-use eframe::egui::{self, Color32, ComboBox, Grid, ProgressBar, RichText};
+use eframe::egui::{self, Color32, ComboBox, Grid, ProgressBar, RichText, Slider};
 
 const BUFFER_SIZES: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 
 pub enum Action {
     None,
     Apply(AudioSettings, muscriptor::Settings),
+    /// Transcription settings changed; they take effect at once (no Apply needed).
+    Model(muscriptor::Settings),
     Download(Size),
     CancelDownload,
     RemoveModel(Size),
@@ -36,6 +40,11 @@ impl SettingsDialog {
 
     fn refresh_devices(&mut self) {
         self.devices = player::output_devices(self.draft.host.as_deref()).map_err(|e| e.to_string());
+    }
+
+    /// The app changed the transcription settings itself (e.g. a finished download).
+    pub fn set_model(&mut self, model: &muscriptor::Settings) {
+        self.model = model.clone();
     }
 
     /// `download`: size and progress of a running model download.
@@ -129,7 +138,11 @@ impl SettingsDialog {
 
 
                 ui.separator();
+                let before: muscriptor::Settings = self.model.clone();
                 self.model_section(ui, download, &mut action);
+                if self.model != before && matches!(action, Action::None) {
+                    action = Action::Model(self.model.clone());
+                }
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -172,13 +185,16 @@ impl SettingsDialog {
                 }
                 None if size.installed() => {
                     ui.colored_label(Color32::LIGHT_GREEN, "✔ Installed");
+                    if size.exported() {
+                        ui.weak("local export, beams decode together");
+                    }
                     if ui.small_button("🗑 Remove").clicked() {
                         *action = Action::RemoveModel(size);
                     }
                 }
                 None if !size.downloadable() => {
                     ui.vertical(|ui| {
-                        ui.weak("Not installed. Not hosted as ONNX: convert it with tools/muscriptor-large.sh");
+                        ui.weak("Not installed. Not hosted as ONNX: export it with tools/muscriptor-export.sh large");
                         ui.weak("(needs a Hugging Face account), then reopen Settings. Files go in:");
                         let dir: String = size.dir().map(|d| d.display().to_string()).unwrap_or_default();
                         ui.label(RichText::new(dir).monospace().small());
@@ -195,7 +211,50 @@ impl SettingsDialog {
                 }
             });
             ui.end_row();
+
+            ui.label("Listen to");
+            ComboBox::from_id_salt("model_source").width(300.0).selected_text(self.model.source.label()).show_ui(ui, |ui| {
+                for s in Source::ALL {
+                    ui.selectable_value(&mut self.model.source, s, s.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "What the model hears for each part. Separated stems can be smeared by the separation; \
+                 the full song is what MuScriptor was trained on, with the part picked by instrument conditioning.",
+            );
+            ui.end_row();
+
+            let size: Size = self.model.size;
+            let dec: &mut Decoding = &mut self.model.decoding;
+            ui.label("Beam size");
+            ui.add(Slider::new(&mut dec.beam, 1..=Decoding::MAX_BEAM))
+                .on_hover_text("Beam search: keeps several candidate transcriptions instead of the first guess. 1 = greedy (fastest).");
+            ui.end_row();
+
+            ui.label("Guidance (CFG)");
+            ui.add(Slider::new(&mut dec.cfg, 1.0..=Decoding::MAX_CFG).step_by(0.1).fixed_decimals(1)).on_hover_text(
+                "Classifier-free guidance: above 1 the model sticks harder to the requested instrument, \
+                 so other instruments leak in less. 1 = off. Try 1.5–3.",
+            );
+            ui.end_row();
+
+            ui.label("");
+            let cost: usize = dec.cost();
+            // A busy 5 s chunk: ~505 prefix frames + ~500 tokens.
+            let gb: f64 = dec.peak_bytes(size, 1000) as f64 / 1e9;
+            ui.vertical(|ui| {
+                ui.weak(if cost == 1 { "Decoding speed: normal".to_owned() } else { format!("Decoding takes about {cost}× as long") });
+                let mem: String = format!("Decoder memory up to about {gb:.1} GB");
+                if gb > 4.0 {
+                    ui.colored_label(Color32::YELLOW, format!("{mem}: lower the beam size or guidance if the system starts swapping"));
+                } else {
+                    ui.weak(mem);
+                }
+            });
+            ui.end_row();
         });
+        ui.weak("Each combination of model and these options is cached per song separately.");
         ui.add(egui::Label::new(RichText::new(muscriptor::CONDITIONS).small()).wrap());
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.model.accepted, "I accept CC BY-NC 4.0 and these conditions");

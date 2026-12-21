@@ -330,3 +330,177 @@ fn transcription_shots() {
     app.settings = Some(SettingsDialog::new(&app.audio, &app.model));
     h.shot(&mut app, &out.join("settings-transcription.png"));
 }
+
+/// Two bars of tuplets: triplet eighths (one with a rest), a quarter-note triplet, triplet hi-hats.
+fn tuplet_song() -> Song {
+    use guitarpro::model::legacy::key_signature::Duration;
+    // (value, triplet, notes as (string, fret)); no notes = rest.
+    let beat = |value: u16, triplet: bool, notes: &[(i8, i16)]| -> Beat {
+        let (tuplet_enters, tuplet_times): (u8, u8) = if triplet { (3, 2) } else { (1, 1) };
+        Beat {
+            duration: Duration { value, tuplet_enters, tuplet_times, ..Default::default() },
+            status: if notes.is_empty() { BeatStatus::Rest } else { BeatStatus::Normal },
+            notes: notes.iter().map(|(string, value)| Note { string: *string, value: *value, kind: NoteType::Normal, ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    };
+    let track = |name: &str, percussion_track: bool, strings: Vec<(i8, i8)>, bars: [Vec<Beat>; 2]| -> Track {
+        let measures: Vec<Measure> = bars
+            .into_iter()
+            .enumerate()
+            .map(|(header_index, beats)| Measure { header_index, voices: vec![Voice { beats, ..Default::default() }], ..Default::default() })
+            .collect();
+        Track { name: name.into(), percussion_track, strings, measures, ..Default::default() }
+    };
+    let gtr: [Vec<Beat>; 2] = [
+        vec![
+            beat(8, true, &[(4, 2)]),
+            beat(8, true, &[(4, 4)]),
+            beat(8, true, &[(3, 2)]),
+            beat(8, true, &[(3, 4)]),
+            beat(8, true, &[]),
+            beat(8, true, &[(2, 3)]),
+            beat(4, true, &[(5, 0), (4, 2)]),
+            beat(4, true, &[(5, 2), (4, 4)]),
+            beat(4, true, &[(5, 3), (4, 5)]),
+        ],
+        vec![beat(8, false, &[(4, 2)]), beat(8, false, &[(4, 4)]), beat(8, false, &[(3, 2)]), beat(8, false, &[(3, 4)]), beat(2, false, &[(5, 0), (4, 2)])],
+    ];
+    let hits = |k: usize| -> Vec<(i8, i16)> {
+        match k % 6 {
+            0 => vec![(1, 42), (2, 36)],
+            3 => vec![(1, 42), (2, 38)],
+            _ => vec![(1, 42)],
+        }
+    };
+    let drums: [Vec<Beat>; 2] = [(0..12).map(|k| beat(8, true, &hits(k))).collect(), (0..8).map(|k| beat(8, false, &hits(k * 6 / 4))).collect()];
+    Song {
+        name: "Triplets".into(),
+        tempo: 100,
+        measure_headers: (1..=2).map(|number| MeasureHeader { number, ..Default::default() }).collect(),
+        tracks: vec![
+            track("Guitar", false, vec![(1, 64), (2, 59), (3, 55), (4, 50), (5, 45), (6, 40)], gtr),
+            track("Drums", true, (1..=6).map(|s| (s, 0)).collect(), drums),
+        ],
+        ..Default::default()
+    }
+}
+
+/// `SHOTS_DIR=… [NOTATION_TAB=file.gp5] cargo test notation_shots -- --ignored`: standard notation view.
+#[test]
+#[ignore]
+fn notation_shots() {
+    let out: PathBuf = PathBuf::from(std::env::var("SHOTS_DIR").expect("SHOTS_DIR"));
+    std::fs::create_dir_all(&out).unwrap();
+    let demo: PathBuf = std::env::temp_dir().join("Midnight Riff.gp5");
+    std::fs::write(&demo, demo_song().write((5, 1, 0), None).unwrap()).unwrap();
+    let tuplets: PathBuf = std::env::temp_dir().join("Triplets.gp5");
+    std::fs::write(&tuplets, tuplet_song().write((5, 1, 0), None).unwrap()).unwrap();
+    let mut tabs: Vec<(PathBuf, &str)> = vec![(demo, "notation-demo.png"), (tuplets, "notation-tuplets.png")];
+    if let Some(t) = std::env::var_os("NOTATION_TAB") {
+        tabs.push((PathBuf::from(t), "notation-tab.png"));
+    }
+    let mut h: Harness = Harness::new();
+    for (tab, name) in tabs {
+        let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![tab]);
+        h.until(&mut app, 30, |a| a.tabs.doc.is_some());
+        h.shot(&mut app, &out.join(format!("tabview-{name}")));
+        app.notation = true;
+        h.shot(&mut app, &out.join(name));
+    }
+}
+
+/// `DEMO_SONG=… [SHOTS_DIR=…] cargo test options_wiring -- --ignored` (needs the small MuScriptor model):
+/// transcription options flow from the app settings to the model and its per-song cache.
+#[test]
+#[ignore]
+fn options_wiring() {
+    use crate::muscriptor::model::Decoding;
+    use crate::transcribe::{Parts, Source};
+    let song: PathBuf = PathBuf::from(std::env::var("DEMO_SONG").expect("DEMO_SONG"));
+    let mut h: Harness = Harness::new();
+    let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![song]);
+    h.until(&mut app, 300, |a| a.track.is_some());
+    let dir: PathBuf = app.song_dir.clone().unwrap();
+    let variant: &str = "muscriptor-small-no-vocals-beam2-cfg1.5";
+    for part in ["guitar", "bass", "drums"] {
+        let _ = std::fs::remove_file(dir.join(format!("{variant}-{part}.notes")));
+    }
+    // What Settings → Transcription sends (Action::Model).
+    app.model.source = Source::NoVocals;
+    app.model.decoding = Decoding { beam: 2, cfg: 1.5 };
+    app.parts = Parts::default();
+
+    // 1. Runs the model with these options and caches per variant.
+    let t: Instant = Instant::now();
+    app.start_transcription();
+    assert!(app.transcription.is_some(), "not started: {:?}", app.message);
+    h.until(&mut app, 600, |a| a.transcription.is_none());
+    let first: Duration = t.elapsed();
+    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.message);
+    for part in ["guitar", "bass", "drums"] {
+        assert!(dir.join(format!("{variant}-{part}.notes")).is_file(), "missing {part} cache");
+    }
+
+    // 2. Same options again: cached, no model run.
+    let t: Instant = Instant::now();
+    app.start_transcription();
+    h.until(&mut app, 60, |a| a.transcription.is_none());
+    assert!(t.elapsed() < first / 3, "rerun took {:?} (first {first:?})", t.elapsed());
+
+    // 3. Tuning change re-fingers from the cache.
+    app.set_tuning(crate::transcribe::tuning::Tuning::from_key("drop-d").unwrap());
+    assert!(app.transcription.is_some(), "tuning change didn't re-finger");
+    h.until(&mut app, 60, |a| a.transcription.is_none());
+
+    // 4. Parts: drums only → one track.
+    app.parts = Parts([false, false, true]);
+    app.start_transcription();
+    h.until(&mut app, 60, |a| a.transcription.is_none());
+    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.message) };
+    assert_eq!(s.tracks.len(), 1);
+
+    // 5. Re-fingering uses the settings that made the tab, not the current ones.
+    app.model.source = Source::Stem;
+    app.parts = Parts::default();
+    app.set_tuning(crate::transcribe::tuning::Tuning::from_key("d-standard").unwrap());
+    h.until(&mut app, 60, |a| a.transcription.is_none());
+    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.message) };
+    assert_eq!(s.tracks.len(), 1, "re-fingered with current settings instead of the shown ones");
+    assert_eq!(app.shown.as_ref().map(|r| r.source), Some(Source::NoVocals));
+
+    // 6. Tuning changed while a job runs is applied when it finishes.
+    let e: crate::transcribe::tuning::Tuning = crate::transcribe::tuning::Tuning::from_key("e-standard").unwrap();
+    app.set_tuning(crate::transcribe::tuning::Tuning::from_key("c-standard").unwrap());
+    assert!(app.transcription.is_some());
+    app.set_tuning(e);
+    h.until(&mut app, 60, |a| a.transcription.is_none() && a.shown.as_ref().is_some_and(|r| r.tuning == e));
+
+    // 7. Cancel: no second job until the cancelled one has stopped.
+    app.model.decoding = Decoding { beam: 3, cfg: 1.0 };
+    for part in ["guitar", "bass", "drums"] {
+        let _ = std::fs::remove_file(dir.join(format!("muscriptor-small-beam3-{part}.notes")));
+    }
+    app.start_transcription();
+    h.until(&mut app, 60, |a| a.transcription.as_ref().is_some_and(|j| j.status.lock().unwrap().stage.starts_with("Transcribing")));
+    app.cancel_transcription();
+    app.start_transcription();
+    assert!(app.transcription.is_none() && app.stopping.is_some(), "started while the old job was still stopping");
+    h.until(&mut app, 120, |a| a.stopping.is_none());
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+
+    // 8. After a restart the shown transcription's settings come back from disk.
+    let shown: Option<(Source, Decoding, Parts)> = app.shown.as_ref().map(|r| (r.source, r.decoding, r.parts));
+    let mut again: App = App::create(&h.ctx, AudioSettings::default(), vec![PathBuf::from(std::env::var("DEMO_SONG").unwrap())]);
+    h.until(&mut again, 300, |a| a.track.is_some());
+    assert_eq!(again.shown.as_ref().map(|r| (r.source, r.decoding, r.parts)), shown);
+
+    // 9. Notation toggle reaches the view.
+    app.notation = true;
+    h.frame(&mut app);
+    assert!(app.tabs.view.notation);
+    if let Some(out) = std::env::var_os("SHOTS_DIR") {
+        h.shot(&mut app, &PathBuf::from(out).join("wiring-notation.png"));
+    }
+    eprintln!("first run {first:?}");
+}

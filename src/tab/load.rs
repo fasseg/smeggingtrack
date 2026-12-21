@@ -213,6 +213,8 @@ fn convert_track(t: &guitarpro::Track, headers: &[MeasureHeader]) -> TabTrack {
                         continue;
                     }
                     let d: i64 = beat_ticks(&b.duration);
+                    let (n, m): (u8, u8) = (b.duration.tuplet_enters, b.duration.tuplet_times);
+                    let tuplet: Option<(u8, u8)> = (n > 0 && m > 0 && n != m).then_some((n, m));
                     let notes: Vec<TabNote> = b
                         .notes
                         .iter()
@@ -236,8 +238,15 @@ fn convert_track(t: &guitarpro::Track, headers: &[MeasureHeader]) -> TabTrack {
                             pos: tick as f32 / len as f32,
                             len: 1.0,
                             notes: Vec::new(),
+                            tuplet: None,
                         });
-                        e.len = e.len.min(d as f32 / (4 * Q) as f32);
+                        // Voices sharing a tick: the shortest beat sets length and tuplet.
+                        let l: f32 = d as f32 / (4 * Q) as f32;
+                        if l < e.len - 1e-6 {
+                            (e.len, e.tuplet) = (l, tuplet);
+                        } else if (l - e.len).abs() <= 1e-6 && e.tuplet.is_none() {
+                            e.tuplet = tuplet;
+                        }
                         e.notes.extend(notes);
                     }
                     tick += d;
@@ -297,6 +306,7 @@ impl DrumMeasures {
                         pos: *pos,
                         len: *len,
                         notes: keys.iter().map(|k| TabNote { key: *k, fret: 0, tie: false, dead: false }).collect(),
+                        tuplet: None,
                     })
                     .collect()
             })
@@ -528,6 +538,38 @@ mod tests {
         let gp7: PathBuf = dir.join("t.gp");
         std::fs::write(&gp7, gp_song.write_gp().unwrap()).unwrap();
         check(load(&gp7).unwrap(), "gp7");
+    }
+
+    #[test]
+    fn tuplets_survive_gp5_and_gp7() {
+        let dir: PathBuf = std::env::temp_dir().join("smeggingtrack-tabtest");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut song: Song = synth_song();
+        // Guitar bar 4: a quarter-note triplet, then two triplet eighths and a triplet-eighth rest, then a quarter.
+        let beat = |value: u16, tuplet: bool, rest: bool| {
+            let mut b: Beat = Beat::default();
+            b.duration.value = value;
+            if tuplet {
+                (b.duration.tuplet_enters, b.duration.tuplet_times) = (3, 2);
+            }
+            b.status = if rest { BeatStatus::Rest } else { BeatStatus::Normal };
+            if !rest {
+                let mut n: Note = Note::default();
+                (n.string, n.value, n.kind) = (6, 3, NoteType::Normal);
+                b.notes.push(n);
+            }
+            b
+        };
+        song.tracks[0].measures[3].voices[0].beats =
+            vec![beat(4, true, false), beat(4, true, false), beat(4, true, false), beat(8, true, false), beat(8, true, true), beat(8, true, false), beat(4, false, false)];
+        for (name, bytes) in [("u.gp5", song.write((5, 1, 0), None).unwrap()), ("u.gp", song.write_gp().unwrap())] {
+            let path: PathBuf = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let TabDoc::Score(s) = load(&path).unwrap() else { panic!("{name}: not a score") };
+            let got: Vec<(f32, Option<(u8, u8)>)> = s.tracks[0].measures[3].iter().map(|b| ((b.pos * 24.0).round(), b.tuplet)).collect();
+            let t: Option<(u8, u8)> = Some((3, 2));
+            assert_eq!(got, vec![(0.0, t), (4.0, t), (8.0, t), (12.0, t), (16.0, t), (18.0, None)], "{name}");
+        }
     }
 
     #[test]

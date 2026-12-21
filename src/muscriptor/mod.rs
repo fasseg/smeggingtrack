@@ -32,7 +32,7 @@ pub enum Size {
     #[default]
     Small,
     Medium,
-    /// Not hosted as ONNX: converted locally with `tools/muscriptor-large.sh`.
+    /// Not hosted as ONNX: exported locally with `tools/muscriptor-export.sh`.
     Large,
 }
 
@@ -50,6 +50,10 @@ impl Size {
     /// Stable id for file names.
     pub fn key(self) -> &'static str {
         self.dir_name()
+    }
+
+    pub fn from_key(k: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == k)
     }
 
     fn dir_name(self) -> &'static str {
@@ -88,12 +92,19 @@ impl Size {
         Ok(base.join(self.dir_name()))
     }
 
+    /// Exported locally by `tools/muscriptor-export.sh` (marker file next to the model).
+    pub fn exported(self) -> bool {
+        self.dir().is_ok_and(|d| d.join("exported").is_file())
+    }
+
     /// Both files present with the expected size (checksums are verified at download).
-    /// Locally converted models have no pinned size: present and non-empty is enough.
+    /// Local exports have no pinned size: present and non-empty is enough.
     pub fn installed(self) -> bool {
         let Ok((cond, lm)) = self.paths() else { return false };
+        let present = || [&cond, &lm].iter().all(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
         match self.files() {
-            [] => [cond, lm].iter().all(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)),
+            [] => present(),
+            _ if self.exported() => present(),
             files => {
                 let dir: &Path = cond.parent().unwrap_or(Path::new("."));
                 files.iter().all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.bytes))
@@ -104,11 +115,13 @@ impl Size {
     pub fn download(self, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
         anyhow::ensure!(
             self.downloadable(),
-            "the large MuScriptor model is not hosted as ONNX; convert it with tools/muscriptor-large.sh and put cond.onnx and lm-int8.onnx in {}",
+            "the large MuScriptor model is not hosted as ONNX; export it with tools/muscriptor-export.sh large, which puts cond.onnx and lm-int8.onnx in {}",
             self.dir()?.display()
         );
         let dir: PathBuf = self.dir()?;
         std::fs::create_dir_all(&dir)?;
+        // Downloaded files replace a local export.
+        let _ = std::fs::remove_file(dir.join("exported"));
         let files: &[ModelFile] = self.files();
         let total: f32 = files.iter().map(|f| f.bytes as f32).sum();
         let mut done: f32 = 0.0;
@@ -140,12 +153,14 @@ impl Size {
 }
 
 /// Persisted transcription settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub size: Size,
     /// User accepted CC BY-NC 4.0 and the conditions of use.
     pub accepted: bool,
+    pub source: crate::transcribe::Source,
+    pub decoding: model::Decoding,
 }
 
 /// Model download running in the background.
@@ -183,7 +198,35 @@ mod tests {
     fn only_small_and_medium_are_downloadable() {
         assert!(Size::Small.downloadable() && Size::Medium.downloadable());
         assert!(!Size::Large.downloadable());
-        assert!(Size::Large.download(&|_| {}, &|| false).unwrap_err().to_string().contains("muscriptor-large.sh"));
+        assert!(Size::Large.download(&|_| {}, &|| false).unwrap_err().to_string().contains("muscriptor-export.sh"));
         assert_eq!(Size::Large.key(), "large");
+    }
+
+    /// In-memory eframe storage, to read settings the way the app does.
+    struct Mem(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for Mem {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn settings_saved_before_new_options_still_load() {
+        use crate::transcribe::Source;
+        let mut mem: Mem = Mem([("k".to_owned(), "(size:Medium,accepted:true)".to_owned())].into());
+        let old: Settings = eframe::get_value(&mem, "k").unwrap();
+        assert_eq!((old.size, old.accepted, old.source), (Size::Medium, true, Source::Stem));
+        assert_eq!(old.decoding, model::Decoding::default());
+        let new: Settings = Settings { source: Source::NoVocals, decoding: model::Decoding { beam: 4, cfg: 2.5 }, ..old };
+        eframe::set_value(&mut mem, "k", &new);
+        assert_eq!(eframe::get_value::<Settings>(&mem, "k"), Some(new));
     }
 }

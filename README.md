@@ -57,6 +57,9 @@ Everything runs offline, except the one-time model downloads.
   - Scales the page to fit, down to a readable minimum, then splits into pages that turn
     automatically during playback.
   - Draws drum parts as a drum grid (crash, ride, hi-hat, toms, snare, kick).
+  - **Tab / Notation** switch: standard notation with clefs (guitar and bass written an octave
+    up), accidentals, beams, rests, ties, triplets and other tuplets, and a percussion staff for
+    drums. The choice is remembered.
   - Has an adjustable offset for each song, so the tab lines up with the recording.
 - **Tab transcription (optional).** [MuScriptor](https://github.com/muscriptor/muscriptor) turns
   the guitar, bass and drum stems into a Guitar Pro tab: notes are fitted to a detected beat grid
@@ -156,7 +159,8 @@ time. It is cached in `~/.cache/ort.pyke.io`.
 smeggingtrack [song] [tab]                  # open a song and/or a tab file
 smeggingtrack --separate <input> <outdir>   # headless: write the six stem WAVs
 smeggingtrack --list-devices                # list audio systems and output devices
-smeggingtrack --transcribe <song> <out.gp5> [--medium|--large] [--tuning=c-standard] [--accept-model-license]
+smeggingtrack --transcribe <song> <out.gp5> [--medium|--large] [--source=mix] [--beam=4] [--cfg=2]
+              [--tuning=c-standard] [--parts=guitar,drums] [--accept-model-license]
                                             # headless: separate + transcribe to Guitar Pro 5
 ```
 
@@ -175,18 +179,45 @@ is not bundled:
 
 1. Open **⚙ Settings → Transcription**, pick a model size and read the terms.
    - **Small** (126 MB) is faster; **Medium** (325 MB) is more accurate.
-   - **Large** (1.4 GB) is not hosted as ONNX, so there is no download button. Convert it
-     yourself with `tools/muscriptor-large.sh`: it needs a Hugging Face account that accepted
-     the terms on [`MuScriptor/muscriptor-large`](https://huggingface.co/MuScriptor/muscriptor-large),
-     about 20 GB of disk and 16 GB of RAM while converting, and installs the result where
-     SmeggingTrack finds it. Large transcribes about 6× slower than small on a CPU, and on
-     synthetic test audio it reported overtones as extra notes, so try medium first.
+   - **Large** (1.4 GB) is not hosted as ONNX, so there is no download button; export it
+     yourself (see [Exporting models](#exporting-models)). Large transcribes about 6× slower than
+     small on a CPU, and on synthetic test audio it reported overtones as extra notes, so try
+     medium first.
 2. Tick **I accept CC BY-NC 4.0 and these conditions** and press **⬇ Download**. The files come
    from [`fpp-ableton/muscriptor-onnx`](https://huggingface.co/fpp-ableton/muscriptor-onnx)
    (pinned revision, SHA256-verified). No Hugging Face account is needed.
-3. Load a song, pick its **Tuning** next to the button, and press **🎼 Transcribe**. The result
+3. Load a song, choose the parts under **Transcribe: …** (any mix of guitar, bass and drums;
+   remembered across songs), pick the **Tuning**, and press **🎼 Transcribe**. The result
    replaces the current tab, is saved with the song like any other tab, and its offset is set
    to the first detected downbeat.
+
+**Options** (⚙ Settings → Transcription, and command-line flags):
+
+| Option | Values | Effect |
+| --- | --- | --- |
+| Listen to (`--source=`) | Separated stem (`stem`), Song without vocals (`no-vocals`), Full song (`mix`) | What the model hears for each part. The part is still picked by instrument conditioning. Stems can carry separation artifacts; the full song is closer to what MuScriptor was trained on, but other instruments may leak in. |
+| Beam size (`--beam=`) | 1–8, default 1 | Beam search keeps several candidate transcriptions instead of committing to the first guess. Takes about N× as long with downloaded models; a [local export](#exporting-models) decodes the beams together, about 20% faster. |
+| Guidance (`--cfg=`) | 1.0–4.0, default 1.0 (off) | Classifier-free guidance: values above 1 make the model stick harder to the requested instrument. Takes about 2× as long. Try 1.5–3. |
+
+Each combination of model size, source, beam and guidance is cached per song separately, so
+switching back to one you already ran is instant. Which settings work best depends on the song:
+compare a few on a short section. With `SMEGGINGTRACK_TRACE=1` the raw model notes and the beat
+grid are printed, which tells you whether a wrong note comes from the model or from the
+tab layout.
+
+The settings that produced a transcription are saved with the song, so changing the tuning
+later, even after a restart, re-fingers exactly those notes.
+
+**Exporting models.** <a id="exporting-models"></a> `tools/muscriptor-export.sh <small|medium|large>`
+builds the ONNX/INT8 files from the original MuScriptor weights and installs them where
+SmeggingTrack finds them. Large is only available this way. For small and medium it replaces the
+downloaded files with an export whose decoder takes several rows at once, so beam search runs
+all beams per step (same results, about 1.2× faster with beam 4; guidance branches still run
+separately to keep results identical). It needs Python 3.10+, git, a Hugging Face account that
+accepted the terms of `MuScriptor/muscriptor-<size>` (each size has its own gate; log in with
+`hf auth login`), and about 3× the checkpoint size in disk and RAM (20 GB for large). The
+script (`tools/muscriptor_export.py`) checks that batched decoding matches single-row decoding
+before installing. Set `MUSCRIPTOR_CKPT=/path/model.safetensors` to reuse a downloaded checkpoint.
 
 **Tunings.** Auto (E standard, or drop D / 5-string bass when the notes go that low), E♭, D, C♯,
 C and B standard, their drop variants (drop D down to drop A), DADGAD, Open G and Open D. The
@@ -194,9 +225,14 @@ bass gets the matching 4-string tuning. The choice is remembered per song. The m
 saved with the song, so switching the tuning re-fingers the transcription within a second, without
 running the model again.
 
+**Parts.** Only the ticked stems go through the model, so transcribing just the guitar takes
+about a third of the time. Each part's notes are saved separately: adding drums to a song whose
+guitar is already transcribed runs the model on the drums only. The beat grid comes from the
+parts you transcribe; drums give the steadiest grid.
+
 How it works:
 
-- The guitar, bass and drum stems are resampled to 16 kHz mono and transcribed in 5-second
+- The selected guitar, bass and drum stems are resampled to 16 kHz mono and transcribed in 5-second
   chunks. Each pass is restricted to the matching MuScriptor instrument groups (guitar:
   acoustic, clean and distorted; bass: acoustic and electric; drums). Notes that start where
   the stem is silent are dropped.
@@ -242,8 +278,9 @@ Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different separatio
   around 2.5 minutes. There is no GPU acceleration yet.
 - **Drums in MuseScore and MusicXML files are not imported.** Use Guitar Pro files for drum parts.
 - **Guitar Pro 8 audio sync points are not used.** Align the tab with the offset control instead.
-- **Rhythm is shown by spacing.** Note positions and short stems show the rhythm; full standard
-  notation (beams, rests, note heads) is not drawn.
+- **Notation is simplified.** No key signatures (everything is spelled with sharps), beams and
+  tuplet brackets are horizontal, nested tuplets are not supported, and notes held across a
+  barline are cut at the bar instead of tied.
 - **Transcriptions are drafts.** They are 4/4 only, quantized to sixteenths, without bends,
   slides or other techniques, and inherit any stem-separation bleed. Guitar suffers most,
   because the guitar stem is the weakest. Fast passages and dense chords need checking by ear.

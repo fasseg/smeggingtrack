@@ -8,6 +8,7 @@ use crate::tab::load::{is_tab_file, TAB_EXT};
 use crate::tab::view::TabView;
 use crate::tab::{TabDoc, TrackKind};
 use crate::transcribe::tuning::Tuning;
+use crate::transcribe::Parts;
 use crate::{tab, transcribe};
 use eframe::egui::{self, Button, Color32, DragValue, ProgressBar, RichText, Slider};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,8 @@ use std::sync::{Arc, MutexGuard};
 
 const AUDIO_KEY: &str = "audio_settings";
 const MODEL_KEY: &str = "transcription_settings";
+const PARTS_KEY: &str = "transcribe_parts";
+const NOTATION_KEY: &str = "notation_view";
 const AUDIO_EXT: [&str; 3] = ["wav", "mp3", "flac"];
 
 pub struct App {
@@ -35,8 +38,16 @@ pub struct App {
     model: muscriptor::Settings,
     download: Option<Download>,
     transcription: Option<transcribe::Job>,
+    /// A cancelled transcription still winding down; no new one starts until it has.
+    stopping: Option<transcribe::Job>,
+    /// Settings that produced the shown transcription, for re-fingering it in another tuning.
+    shown: Option<transcribe::Request>,
     /// Guitar/bass tuning for transcribing the current song.
     tuning: Tuning,
+    /// Stems 🎼 Transcribe writes; remembered across songs.
+    parts: Parts,
+    /// Standard notation instead of tab; remembered across sessions.
+    notation: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +66,8 @@ impl App {
         let model: muscriptor::Settings = cc.storage.and_then(|s| eframe::get_value(s, MODEL_KEY)).unwrap_or_default();
         let mut app: Self = Self::create(&cc.egui_ctx, audio, files);
         app.model = model;
+        app.parts = cc.storage.and_then(|s| eframe::get_value(s, PARTS_KEY)).unwrap_or_default();
+        app.notation = cc.storage.and_then(|s| eframe::get_value(s, NOTATION_KEY)).unwrap_or_default();
         app
     }
 
@@ -78,7 +91,11 @@ impl App {
             model: muscriptor::Settings::default(),
             download: None,
             transcription: None,
+            stopping: None,
+            shown: None,
             tuning: Tuning::Auto,
+            parts: Parts::default(),
+            notation: false,
         };
         let (tabs, songs): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_tab_file(p));
         if let Some(p) = songs.into_iter().last() {
@@ -114,6 +131,7 @@ impl App {
         self.message = None;
         self.tabs = Tabs::default();
         self.cancel_transcription();
+        self.shown = None;
         self.tuning = Tuning::Auto;
         self.job = Some(Job::spawn(path, ctx.clone()));
     }
@@ -185,18 +203,39 @@ impl App {
     fn cancel_transcription(&mut self) {
         if let Some(t) = self.transcription.take() {
             t.cancel.store(true, Ordering::Relaxed);
+            // An older one still stopping is simply dropped; its thread ends on its own.
+            self.stopping = Some(t);
         }
     }
 
     fn start_transcription(&mut self) {
-        let (Some((input, set)), Some(dir)) = (&self.track, &self.song_dir) else { return };
-        if !self.model.size.installed() && !transcribe::has_saved_notes(dir, self.model.size) {
+        let Some((input, _)) = &self.track else { return };
+        let req: transcribe::Request = self.transcription_request(transcribe::meta_for(input));
+        self.spawn_transcription(req);
+    }
+
+    fn spawn_transcription(&mut self, req: transcribe::Request) {
+        let (Some((_, set)), Some(dir)) = (&self.track, &self.song_dir) else { return };
+        if self.transcription.is_some() || self.stopping.is_some() {
+            return;
+        }
+        if !req.size.installed() && !transcribe::has_saved_notes(dir, &req) {
             self.message = Some(("Download the MuScriptor model in ⚙ Settings → Transcription first.".into(), true));
             self.open_settings();
             return;
         }
-        let req: transcribe::Request = transcribe::Request { size: self.model.size, tuning: self.tuning, meta: transcribe::meta_for(input) };
         self.transcription = Some(transcribe::Job::spawn(set.clone(), req, dir.clone(), self.ctx.clone()));
+    }
+
+    fn transcription_request(&self, meta: (String, String)) -> transcribe::Request {
+        transcribe::Request {
+            size: self.model.size,
+            source: self.model.source,
+            decoding: self.model.decoding,
+            tuning: self.tuning,
+            parts: self.parts,
+            meta,
+        }
     }
 
     /// Remember the tuning; re-finger a loaded transcription right away (the model notes are cached).
@@ -207,14 +246,39 @@ impl App {
         {
             self.message = Some((format!("Could not remember the tuning: {e}"), true));
         }
-        if self.tabs.name == transcribe::FILE_NAME && self.transcription.is_none() {
-            self.start_transcription();
+        // A running job picks the new tuning up when it finishes (poll_transcription).
+        if self.transcription.is_none() {
+            self.refinger();
+        }
+    }
+
+    /// Re-write the shown transcription in the current tuning from its cached notes; never runs
+    /// the model. Uses the settings that made it, not whatever Settings say now.
+    fn refinger(&mut self) {
+        if self.tabs.name != transcribe::FILE_NAME {
+            return;
+        }
+        let Some((input, _)) = &self.track else { return };
+        let base: transcribe::Request = match &self.shown {
+            Some(r) => r.clone(),
+            // Saved before settings were recorded: assume the current ones.
+            None => self.transcription_request(transcribe::meta_for(input)),
+        };
+        let req: transcribe::Request = transcribe::Request { tuning: self.tuning, ..base };
+        if self.song_dir.as_ref().is_some_and(|d| transcribe::has_saved_notes(d, &req)) {
+            self.spawn_transcription(req);
+        } else {
+            self.message = Some(("The tuning applies to the next 🎼 Transcribe.".into(), false));
         }
     }
 
     fn poll_transcription(&mut self) {
+        if self.stopping.as_ref().is_some_and(|j| j.status.lock().unwrap().result.is_some()) {
+            self.stopping = None;
+        }
         let Some(job) = &self.transcription else { return };
         let Some(res) = job.status.lock().unwrap().result.take() else { return };
+        let req: transcribe::Request = job.req.clone();
         self.transcription = None;
         match res {
             Ok(out) => {
@@ -225,6 +289,17 @@ impl App {
                     self.message = Some(("Transcription loaded. It's a draft: check it against the recording.".into(), false));
                 }
                 let _ = std::fs::remove_file(&out.path);
+                if let Some(dir) = &self.song_dir
+                    && let Err(e) = transcribe::save_settings(dir, &req)
+                {
+                    eprintln!("could not save transcription settings: {e}");
+                }
+                let changed: bool = req.tuning != self.tuning;
+                self.shown = Some(req);
+                // Tuning changed while it ran.
+                if changed {
+                    self.refinger();
+                }
             }
             Err(e) if e.to_string() == "cancelled" => {}
             Err(e) => self.message = Some((format!("Transcription failed: {e:#}"), true)),
@@ -240,6 +315,9 @@ impl App {
             Ok(()) => {
                 self.model.size = size;
                 self.model.accepted = true;
+                if let Some(d) = &mut self.settings {
+                    d.set_model(&self.model);
+                }
                 self.message = Some(("MuScriptor model installed. Use 🎼 Transcribe on a loaded song.".into(), false));
             }
             Err(e) if e == "cancelled" => {}
@@ -269,6 +347,7 @@ impl App {
                 Ok((set, dir)) => {
                     let set: Arc<StemSet> = Arc::new(set);
                     self.mixer.set_stems(Some(set.clone()));
+                    self.shown = transcribe::load_settings(&dir, transcribe::meta_for(&input));
                     self.track = Some((input, set));
                     self.seek_pos = 0.0;
                     self.tuning = transcribe::load_tuning(&dir);
@@ -401,11 +480,20 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let can: bool = self.track.is_some() && self.transcription.is_none();
+            ui.add_enabled_ui(self.transcription.is_none(), |ui| {
+                ui.menu_button(format!("Transcribe: {}", self.parts.summary()), |ui| {
+                    for (i, name) in Parts::NAMES.iter().enumerate() {
+                        ui.checkbox(&mut self.parts.0[i], *name);
+                    }
+                })
+                .response
+                .on_hover_text("Stems 🎼 Transcribe runs through the model; each part is kept, so adding one later only runs that one");
+            });
+            let can: bool = self.track.is_some() && self.transcription.is_none() && self.stopping.is_none() && self.parts.any();
             let btn = ui
                 .add_enabled(can, Button::new("🎼 Transcribe").small())
-                .on_hover_text("Write a guitar, bass and drum tab from the stems with MuScriptor (replaces the current tab)")
-                .on_disabled_hover_text("Open a song first");
+                .on_hover_text(format!("Write a tab for {} from the stems with MuScriptor (replaces the current tab)", self.parts.summary().to_lowercase()))
+                .on_disabled_hover_text(if self.parts.any() { "Open a song first" } else { "Pick at least one part" });
             if btn.clicked() {
                 self.start_transcription();
             }
@@ -433,6 +521,9 @@ impl App {
                 if ui.small_button("Cancel").clicked() {
                     self.cancel_transcription();
                 }
+            } else if self.stopping.is_some() {
+                ui.spinner();
+                ui.weak("Stopping…");
             }
             ui.separator();
             ui.label("📄 Tab:");
@@ -462,6 +553,9 @@ impl App {
                         }
                     }
                 });
+                ui.selectable_value(&mut self.notation, false, "Tab").on_hover_text("Show tablature");
+                ui.selectable_value(&mut self.notation, true, "Notation").on_hover_text("Show standard notation");
+                view.notation = self.notation;
                 ui.checkbox(&mut view.collapse, "Collapse repeats");
                 ui.checkbox(&mut view.follow, "Follow");
                 let r: egui::Response = ui
@@ -494,6 +588,8 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, AUDIO_KEY, &self.audio);
         eframe::set_value(storage, MODEL_KEY, &self.model);
+        eframe::set_value(storage, PARTS_KEY, &self.parts);
+        eframe::set_value(storage, NOTATION_KEY, &self.notation);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -572,6 +668,7 @@ impl App {
                     }
                     self.model = m;
                 }
+                Action::Model(m) => self.model = m,
                 Action::Download(size) => {
                     if self.download.is_none() {
                         self.model.accepted = true;

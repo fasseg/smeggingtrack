@@ -1,6 +1,7 @@
 //! Format-independent tab model used by the viewer.
 
 pub mod load;
+pub mod notation;
 pub mod view;
 
 pub enum TrackKind {
@@ -24,6 +25,8 @@ pub struct TabBeat {
     pub pos: f32,
     pub len: f32,
     pub notes: Vec<TabNote>,
+    /// Written tuplet: `n` notes in the time of `m` (e.g. (3, 2) for a triplet).
+    pub tuplet: Option<(u8, u8)>,
 }
 
 pub struct TabTrack {

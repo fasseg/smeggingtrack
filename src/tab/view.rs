@@ -1,5 +1,6 @@
 //! Paginated score page: stacked instrument staves, collapsed repeats, auto-fit.
 
+use super::notation::{self, Clef, MeasureCtx, Pen};
 use super::{TabBeat, TabDoc, TabScore, TabTrack, TrackKind};
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2};
 
@@ -10,6 +11,11 @@ const STAFF_GAP: f32 = 16.0;
 const SYS_GAP: f32 = 12.0;
 const LABEL_W: f32 = 58.0;
 const BEAT_W: f32 = 22.0;
+/// Notation needs room for accidentals and note heads.
+const BEAT_W_NOTATION: f32 = 30.0;
+/// Room for a stacked time signature at the start of a measure (notation).
+const TIME_SIG_W: f32 = 18.0;
+const REPEAT_W: f32 = 10.0;
 const MIN_CELL_W: f32 = 70.0;
 const MAX_SCALE: f32 = 1.3;
 /// Below this the page gets hard to read; paginate instead.
@@ -24,6 +30,8 @@ pub struct TabView {
     pub tracks: Vec<usize>,
     pub follow: bool,
     pub collapse: bool,
+    /// Standard notation instead of tab.
+    pub notation: bool,
     /// Seconds added to audio time to get tab time.
     pub offset: f32,
     pub page: usize,
@@ -57,16 +65,24 @@ struct Lanes {
     drums: bool,
     /// Drum row order codes (drums only).
     orders: Vec<u8>,
+    /// Set in notation mode.
+    clef: Option<Clef>,
+    top_pad: f32,
+    bot_pad: f32,
 }
 
 impl Lanes {
-    fn of(track: &TabTrack) -> Self {
+    fn of(track: &TabTrack, notation_view: bool) -> Self {
+        if notation_view {
+            let clef: Clef = notation::clef_for(track);
+            let (lo, hi) = notation::extent(track, clef);
+            // Half-gaps beyond the staff plus room for stems/beams.
+            let pad = |steps: i32| ((steps.max(0) + 7) as f32 * notation::GAP * 0.5).min(90.0);
+            return Self { labels: Vec::new(), drums: false, orders: Vec::new(), clef: Some(clef), top_pad: pad(hi - 8), bot_pad: pad(-lo) };
+        }
+        let tab = |labels: Vec<String>, drums: bool, orders: Vec<u8>| Self { labels, drums, orders, clef: None, top_pad: STAFF_PAD, bot_pad: STAFF_PAD };
         match &track.kind {
-            TrackKind::Strings(tuning) => Self {
-                labels: tuning.iter().map(|m| NOTE_NAMES[usize::from(*m) % 12].to_string()).collect(),
-                drums: false,
-                orders: Vec::new(),
-            },
+            TrackKind::Strings(tuning) => tab(tuning.iter().map(|m| NOTE_NAMES[usize::from(*m) % 12].to_string()).collect(), false, Vec::new()),
             TrackKind::Drums => {
                 let mut used: Vec<(u8, &'static str)> = track
                     .measures
@@ -80,11 +96,7 @@ impl Lanes {
                     .collect();
                 used.sort_unstable();
                 used.dedup();
-                Self {
-                    labels: used.iter().map(|(_, l)| (*l).to_string()).collect(),
-                    drums: true,
-                    orders: used.iter().map(|(o, _)| *o).collect(),
-                }
+                tab(used.iter().map(|(_, l)| (*l).to_string()).collect(), true, used.iter().map(|(o, _)| *o).collect())
             }
         }
     }
@@ -98,7 +110,15 @@ impl Lanes {
     }
 
     fn staff_h(&self) -> f32 {
-        (self.labels.len().max(1) as f32 - 1.0) * LINE_GAP
+        if self.clef.is_some() {
+            4.0 * notation::GAP
+        } else {
+            (self.labels.len().max(1) as f32 - 1.0) * LINE_GAP
+        }
+    }
+
+    fn height(&self) -> f32 {
+        self.top_pad + self.staff_h() + self.bot_pad
     }
 }
 
@@ -121,8 +141,7 @@ fn drum_row(note: u8) -> (u8, &'static str, &'static str) {
 
 /// Sensible default parts: first guitar-ish, first bass-ish, first drum track.
 pub fn default_tracks(score: &TabScore) -> Vec<usize> {
-    let is_bass = |t: &TabTrack| matches!(&t.kind, TrackKind::Strings(s) if s.iter().min().is_some_and(|m| *m < 36))
-        || t.name.to_lowercase().contains("bass");
+    let is_bass = notation::is_bass;
     let gtr: Option<usize> = score.tracks.iter().position(|t| matches!(t.kind, TrackKind::Strings(_)) && !is_bass(t));
     let bass: Option<usize> = score.tracks.iter().position(|t| matches!(t.kind, TrackKind::Strings(_)) && is_bass(t));
     let drums: Option<usize> = score.tracks.iter().position(|t| matches!(t.kind, TrackKind::Drums));
@@ -220,7 +239,7 @@ fn layout(cells: &[Cell], sys_h: f32, size: Vec2) -> Layout {
 
 impl TabView {
     pub fn new(tracks: Vec<usize>, offset: f32) -> Self {
-        Self { tracks, follow: true, collapse: true, offset, page: 0, pages: 1, last_cursor_page: None }
+        Self { tracks, follow: true, collapse: true, notation: false, offset, page: 0, pages: 1, last_cursor_page: None }
     }
 
     pub fn turn(&mut self, delta: i32) {
@@ -247,7 +266,8 @@ impl TabView {
             return;
         }
         let tracks: Vec<usize> = self.tracks.clone();
-        let lanes: Vec<Lanes> = tracks.iter().map(|t| Lanes::of(&score.tracks[*t])).collect();
+        let lanes: Vec<Lanes> = tracks.iter().map(|t| Lanes::of(&score.tracks[*t], self.notation)).collect();
+        let beat_w: f32 = if self.notation { BEAT_W_NOTATION } else { BEAT_W };
         let units: Vec<Unit> = units(score, &tracks, self.collapse);
         let mut cells: Vec<Cell> = Vec::new();
         let mut cell_of: Vec<usize> = vec![0; score.measures.len()];
@@ -255,7 +275,8 @@ impl TabView {
             let first: usize = cells.len();
             for m in u.start..u.start + u.len {
                 let beats: usize = tracks.iter().map(|t| score.tracks[*t].measures.get(m).map_or(0, Vec::len)).max().unwrap_or(0);
-                cells.push(Cell { measure: m, unit: ui_idx, width: (beats as f32 * BEAT_W + 24.0).max(MIN_CELL_W) });
+                let lead: f32 = if self.notation { sig_lead(score, m) } else { 0.0 };
+                cells.push(Cell { measure: m, unit: ui_idx, width: (beats as f32 * beat_w + 24.0).max(MIN_CELL_W) + lead });
             }
             for r in 0..u.reps {
                 for j in 0..u.len {
@@ -263,7 +284,7 @@ impl TabView {
                 }
             }
         }
-        let sys_h: f32 = SYS_HEADER + lanes.iter().map(|l| l.staff_h() + 2.0 * STAFF_PAD).sum::<f32>()
+        let sys_h: f32 = SYS_HEADER + lanes.iter().map(Lanes::height).sum::<f32>()
             + STAFF_GAP * (lanes.len() as f32 - 1.0)
             + SYS_GAP;
 
@@ -341,6 +362,10 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn pen(&self, top: f32) -> Pen<'_> {
+        Pen { painter: self.painter, s: self.s, fg: self.fg, dim: self.dim, top }
+    }
+
     fn text(&self, pos: Pos2, anchor: Align2, t: impl ToString, size: f32, color: Color32) {
         self.painter.text(pos, anchor, t, FontId::proportional(size * self.s), color);
     }
@@ -365,10 +390,10 @@ impl Ctx<'_> {
 
         // Staff y-ranges.
         let mut staff_tops: Vec<f32> = Vec::with_capacity(lanes.len());
-        let mut y: f32 = top + SYS_HEADER * s + STAFF_PAD * s;
+        let mut y: f32 = top + SYS_HEADER * s;
         for l in lanes {
-            staff_tops.push(y);
-            y += (l.staff_h() + 2.0 * STAFF_PAD + STAFF_GAP) * s;
+            staff_tops.push(y + l.top_pad * s);
+            y += (l.height() + STAFF_GAP) * s;
         }
         let sys_bottom: f32 = staff_tops.last().copied().unwrap_or(y) + lanes.last().map_or(0.0, Lanes::staff_h) * s;
 
@@ -385,7 +410,7 @@ impl Ctx<'_> {
             && ci < base + cells.len()
         {
             let k: usize = ci - base;
-            let r: Rect = Rect::from_min_max(Pos2::new(cell_x[k], top + 2.0 * s), Pos2::new(cell_x[k] + widths[k], sys_bottom + STAFF_PAD * s));
+            let r: Rect = Rect::from_min_max(Pos2::new(cell_x[k], top + 2.0 * s), Pos2::new(cell_x[k] + widths[k], sys_bottom + lanes.last().map_or(STAFF_PAD, |l| l.bot_pad) * s));
             self.painter.rect_filled(r, 3.0, self.sel.gamma_multiply(0.25));
             let _ = m;
         }
@@ -393,6 +418,13 @@ impl Ctx<'_> {
         // Track + lane labels.
         for ((ti, l), sy) in tracks.iter().zip(lanes).zip(&staff_tops) {
             let name: &str = &score.tracks[*ti].name;
+            if let Some(clef) = l.clef {
+                self.text(Pos2::new(left + 2.0 * s, sy - 1.4 * notation::GAP * s), Align2::LEFT_BOTTOM, name, 9.0, self.fg);
+                let pen: Pen<'_> = self.pen(*sy);
+                pen.staff(x0, x_end);
+                pen.clef(clef, x0 - 10.0 * s);
+                continue;
+            }
             self.text(Pos2::new(left + 2.0 * s, sy - 3.0 * s), Align2::LEFT_BOTTOM, name, 9.0, self.fg);
             for (r, lab) in l.labels.iter().enumerate() {
                 let ly: f32 = sy + r as f32 * LINE_GAP * s;
@@ -414,7 +446,9 @@ impl Ctx<'_> {
             self.text(Pos2::new(hx, head_y), Align2::LEFT_CENTER, m + 1, 8.0, self.dim);
             hx += 16.0 * s;
             let prev = m.checked_sub(1).map(|p| &score.measures[p]);
-            if prev.is_none_or(|p| p.num != info.num || p.den != info.den) {
+            let notation_view: bool = lanes.iter().any(|l| l.clef.is_some());
+            let lead: f32 = if notation_view { sig_lead(score, m) * s } else { 0.0 };
+            if !notation_view && time_sig_shown(score, m) {
                 self.text(Pos2::new(hx, head_y), Align2::LEFT_CENTER, format!("{}/{}", info.num, info.den), 9.0, self.fg);
                 hx += 24.0 * s;
             }
@@ -453,14 +487,30 @@ impl Ctx<'_> {
                 if info.repeat_close > 1 {
                     self.repeat_sign(cx + cw, *sy, bottom, false);
                 }
+                if let Some(clef) = l.clef {
+                    let pen: Pen<'_> = self.pen(*sy);
+                    if time_sig_shown(score, m) {
+                        let rep_w: f32 = if info.repeat_open { REPEAT_W * s } else { 0.0 };
+                        pen.time_sig(cx + 4.0 * s + rep_w + TIME_SIG_W * s * 0.5, info.num, info.den);
+                    }
+                    let beats: &[TabBeat] = score.tracks[*ti].measures.get(m).map_or(&[], Vec::as_slice);
+                    let ctx: MeasureCtx<'_> = MeasureCtx { track: &score.tracks[*ti], clef, beats, num: info.num, den: info.den };
+                    notation::draw_measure(&pen, &ctx, &|f: f32| beat_x(cx, cw, lead, s, f));
+                    continue;
+                }
                 let Some(beats) = score.tracks[*ti].measures.get(m) else { continue };
                 self.beats(beats, l, cx, cw, *sy, bottom);
+                // Tuplet numbers under the stems, grouped as in notation.
+                for (a, b, n) in notation::tuplet_spans(beats, info.num, info.den, l.drums) {
+                    let x: f32 = (beat_x(cx, cw, 0.0, s, a) + beat_x(cx, cw, 0.0, s, b)) * 0.5;
+                    self.text(Pos2::new(x, bottom + 18.0 * s), Align2::CENTER_CENTER, n, 8.0, self.dim);
+                }
             }
 
             if let Some((_, ci, frac)) = cursor
                 && cell_index_matches(units, cell, ci)
             {
-                let px: f32 = cx + 10.0 * s + frac * (cw - 20.0 * s);
+                let px: f32 = beat_x(cx, cw, lead, s, frac);
                 self.painter.line_segment([Pos2::new(px, top + SYS_HEADER * s), Pos2::new(px, sys_bottom + 6.0 * s)], Stroke::new(2.0 * s.max(0.8), CURSOR));
             }
         }
@@ -476,7 +526,9 @@ impl Ctx<'_> {
         self.painter.line_segment([Pos2::new(x + dir * 1.5 * s, top), Pos2::new(x + dir * 1.5 * s, bottom)], Stroke::new(3.0 * s, self.fg));
         self.painter.line_segment([Pos2::new(x + dir * 5.0 * s, top), Pos2::new(x + dir * 5.0 * s, bottom)], Stroke::new(1.0, self.fg));
         let mid: f32 = (top + bottom) * 0.5;
-        let gap: f32 = ((bottom - top) * 0.18).max(3.0 * s);
+        // Five-line staff: dots in the 2nd and 3rd spaces.
+        let five: bool = ((bottom - top) - 4.0 * notation::GAP * s).abs() < 0.5;
+        let gap: f32 = if five { notation::GAP * s * 0.5 } else { ((bottom - top) * 0.18).max(3.0 * s) };
         for y in [mid - gap, mid + gap] {
             self.painter.circle_filled(Pos2::new(x + dir * 9.0 * s, y), 1.8 * s, self.fg);
         }
@@ -484,9 +536,8 @@ impl Ctx<'_> {
 
     fn beats(&self, beats: &[TabBeat], l: &Lanes, cx: f32, cw: f32, top: f32, bottom: f32) {
         let s: f32 = self.s;
-        let pad: f32 = 10.0 * s;
         for beat in beats {
-            let bx: f32 = cx + pad + beat.pos * (cw - 2.0 * pad);
+            let bx: f32 = beat_x(cx, cw, 0.0, s, beat.pos);
             for n in &beat.notes {
                 let Some(r) = l.row(n.key) else { continue };
                 let y: f32 = top + r as f32 * LINE_GAP * s;
@@ -520,6 +571,24 @@ impl Ctx<'_> {
     }
 }
 
+/// x of a measure fraction inside a cell; `lead` reserves room for a time signature.
+fn beat_x(cx: f32, cw: f32, lead: f32, s: f32, frac: f32) -> f32 {
+    let pad: f32 = 10.0 * s;
+    cx + pad + lead + frac * (cw - 2.0 * pad - lead)
+}
+
+/// Room before the first note: repeat sign and/or time signature (notation).
+fn sig_lead(score: &TabScore, m: usize) -> f32 {
+    let sig: f32 = if time_sig_shown(score, m) { TIME_SIG_W } else { 0.0 };
+    let rep: f32 = if score.measures[m].repeat_open { REPEAT_W } else { 0.0 };
+    sig + rep
+}
+
+/// First measure or a meter change.
+fn time_sig_shown(score: &TabScore, m: usize) -> bool {
+    m.checked_sub(1).map(|p| &score.measures[p]).is_none_or(|p| p.num != score.measures[m].num || p.den != score.measures[m].den)
+}
+
 /// Global cell index of `c` equals `ci`.
 fn cell_index_matches(units: &[Unit], c: &Cell, ci: usize) -> bool {
     let base: usize = units[..c.unit].iter().map(|u| u.len).sum::<usize>();
@@ -532,7 +601,7 @@ mod tests {
     use crate::tab::{MeasureInfo, TabNote};
 
     fn score(pattern: &[u8]) -> TabScore {
-        let beats = |f: u8| vec![TabBeat { pos: 0.0, len: 0.25, notes: vec![TabNote { key: 0, fret: f, tie: false, dead: false }] }];
+        let beats = |f: u8| vec![TabBeat { pos: 0.0, len: 0.25, notes: vec![TabNote { key: 0, fret: f, tie: false, dead: false }], tuplet: None }];
         TabScore {
             title: String::new(),
             artist: String::new(),
