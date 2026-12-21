@@ -29,6 +29,7 @@ fn dims(size: Size) -> Dims {
     match size {
         Size::Small => Dims { dim: 768, heads: 12, layers: 14, card: 1393 },
         Size::Medium => Dims { dim: 1024, heads: 16, layers: 24, card: 1395 },
+        Size::Large => Dims { dim: 1536, heads: 24, layers: 48, card: 1395 },
     }
 }
 

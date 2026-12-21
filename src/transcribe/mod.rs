@@ -261,12 +261,12 @@ pub fn meta_for(path: &Path) -> (String, String) {
     (artist.unwrap_or_default(), title.unwrap_or(stem))
 }
 
-/// Headless: `--transcribe <audio> <out.gp5> [--medium] [--tuning=<key>] [--accept-model-license]`.
+/// Headless: `--transcribe <audio> <out.gp5> [--medium|--large] [--tuning=<key>] [--accept-model-license]`.
 pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let pos: Vec<&std::ffi::OsString> = args.iter().filter(|a| !a.to_string_lossy().starts_with("--")).collect();
     let (Some(input), Some(out)) = (pos.first(), pos.get(1)) else {
-        anyhow::bail!("usage: smeggingtrack --transcribe <audio> <out.gp5> [--medium] [--tuning=<key>] [--accept-model-license]");
+        anyhow::bail!("usage: smeggingtrack --transcribe <audio> <out.gp5> [--medium|--large] [--tuning=<key>] [--accept-model-license]");
     };
     let tuning: Tuning = match args.iter().find_map(|a| a.to_str()?.strip_prefix("--tuning=")) {
         None => Tuning::Auto,
@@ -276,7 +276,11 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
         })?,
     };
     let (input, out): (PathBuf, PathBuf) = (PathBuf::from(input), PathBuf::from(out));
-    let size: Size = if flag("--medium") { Size::Medium } else { Size::Small };
+    let size: Size = match (flag("--medium"), flag("--large")) {
+        (_, true) => Size::Large,
+        (true, _) => Size::Medium,
+        _ => Size::Small,
+    };
     let never: AtomicBool = AtomicBool::new(false);
     let last: Mutex<String> = Mutex::new(String::new());
     let report = |stage: &str, p: f32| {
@@ -288,6 +292,9 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
         }
     };
     if !size.installed() {
+        if !size.downloadable() {
+            size.download(&|_| {}, &|| false)?; // fails with the conversion instructions
+        }
         anyhow::ensure!(
             flag("--accept-model-license"),
             "{}\nDetails: {}\nRe-run with --accept-model-license to download the model.",

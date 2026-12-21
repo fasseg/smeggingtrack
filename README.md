@@ -156,7 +156,7 @@ time. It is cached in `~/.cache/ort.pyke.io`.
 smeggingtrack [song] [tab]                  # open a song and/or a tab file
 smeggingtrack --separate <input> <outdir>   # headless: write the six stem WAVs
 smeggingtrack --list-devices                # list audio systems and output devices
-smeggingtrack --transcribe <song> <out.gp5> [--medium] [--tuning=c-standard] [--accept-model-license]
+smeggingtrack --transcribe <song> <out.gp5> [--medium|--large] [--tuning=c-standard] [--accept-model-license]
                                             # headless: separate + transcribe to Guitar Pro 5
 ```
 
@@ -175,6 +175,12 @@ is not bundled:
 
 1. Open **⚙ Settings → Transcription**, pick a model size and read the terms.
    - **Small** (126 MB) is faster; **Medium** (325 MB) is more accurate.
+   - **Large** (1.4 GB) is not hosted as ONNX, so there is no download button. Convert it
+     yourself with `tools/muscriptor-large.sh`: it needs a Hugging Face account that accepted
+     the terms on [`MuScriptor/muscriptor-large`](https://huggingface.co/MuScriptor/muscriptor-large),
+     about 20 GB of disk and 16 GB of RAM while converting, and installs the result where
+     SmeggingTrack finds it. Large transcribes about 6× slower than small on a CPU, and on
+     synthetic test audio it reported overtones as extra notes, so try medium first.
 2. Tick **I accept CC BY-NC 4.0 and these conditions** and press **⬇ Download**. The files come
    from [`fpp-ableton/muscriptor-onnx`](https://huggingface.co/fpp-ableton/muscriptor-onnx)
    (pinned revision, SHA256-verified). No Hugging Face account is needed.
@@ -213,7 +219,7 @@ ship the weights.
 | Separated stems, saved tab, tab offset and tuning, transcribed notes | `~/.cache/smeggingtrack/<sha256 of song>/` |
 | Model, if not packaged | `~/.local/share/smeggingtrack/htdemucs_6s.onnx` (downloaded on first run, SHA256-verified) |
 | Packaged model | `/usr/share/smeggingtrack/` (Arch), `/app/share/smeggingtrack/` (Flatpak) |
-| MuScriptor model (optional) | `~/.local/share/smeggingtrack/muscriptor/{small,medium}/` |
+| MuScriptor model (optional) | `~/.local/share/smeggingtrack/muscriptor/{small,medium,large}/` |
 | Window, audio and transcription settings | eframe storage in `~/.local/share/smeggingtrack/` |
 
 Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different separation model, and

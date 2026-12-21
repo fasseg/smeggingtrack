@@ -9,7 +9,7 @@ pub mod model;
 
 use crate::engine;
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,15 +32,18 @@ pub enum Size {
     #[default]
     Small,
     Medium,
+    /// Not hosted as ONNX: converted locally with `tools/muscriptor-large.sh`.
+    Large,
 }
 
 impl Size {
-    pub const ALL: [Size; 2] = [Size::Small, Size::Medium];
+    pub const ALL: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
 
     pub fn label(self) -> &'static str {
         match self {
             Size::Small => "Small (126 MB, faster)",
             Size::Medium => "Medium (325 MB, more accurate)",
+            Size::Large => "Large (1.4 GB, slowest, most accurate; convert yourself)",
         }
     }
 
@@ -53,19 +56,26 @@ impl Size {
         match self {
             Size::Small => "small",
             Size::Medium => "medium",
+            Size::Large => "large",
         }
     }
 
-    fn files(self) -> [ModelFile; 2] {
+    /// Small and medium are downloaded from a pinned ONNX conversion; large is not hosted.
+    pub fn downloadable(self) -> bool {
+        !self.files().is_empty()
+    }
+
+    fn files(self) -> &'static [ModelFile] {
         match self {
-            Size::Small => [
+            Size::Small => &[
                 ModelFile { name: "cond.onnx", bytes: 23_565_559, sha256: "566d51d0460bb521af32891f75a7a052e4c21d2b3ee2540b851873de3b4fcd3b" },
                 ModelFile { name: "lm-int8.onnx", bytes: 108_492_863, sha256: "a81e10580de32d45f88fc280c36107e507c89164aee6d1e87b7e74d43e880926" },
             ],
-            Size::Medium => [
+            Size::Medium => &[
                 ModelFile { name: "cond.onnx", bytes: 25_121_019, sha256: "27a26d8339ab971558f2402d303a1c9533a310678d34834f9aefe13fb6484c3f" },
                 ModelFile { name: "lm-int8.onnx", bytes: 315_231_060, sha256: "514409bb224d02850b8ce4f14336c58a8c6dc38470417ec7fb29c80951c1c104" },
             ],
+            Size::Large => &[],
         }
     }
 
@@ -79,18 +89,30 @@ impl Size {
     }
 
     /// Both files present with the expected size (checksums are verified at download).
+    /// Locally converted models have no pinned size: present and non-empty is enough.
     pub fn installed(self) -> bool {
-        let Ok(dir) = self.dir() else { return false };
-        self.files().iter().all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.bytes))
+        let Ok((cond, lm)) = self.paths() else { return false };
+        match self.files() {
+            [] => [cond, lm].iter().all(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)),
+            files => {
+                let dir: &Path = cond.parent().unwrap_or(Path::new("."));
+                files.iter().all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.bytes))
+            }
+        }
     }
 
     pub fn download(self, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
+        anyhow::ensure!(
+            self.downloadable(),
+            "the large MuScriptor model is not hosted as ONNX; convert it with tools/muscriptor-large.sh and put cond.onnx and lm-int8.onnx in {}",
+            self.dir()?.display()
+        );
         let dir: PathBuf = self.dir()?;
         std::fs::create_dir_all(&dir)?;
-        let files: [ModelFile; 2] = self.files();
+        let files: &[ModelFile] = self.files();
         let total: f32 = files.iter().map(|f| f.bytes as f32).sum();
         let mut done: f32 = 0.0;
-        for f in &files {
+        for f in files {
             let dest: PathBuf = dir.join(f.name);
             if !std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.bytes) {
                 let url: String = format!("{REPO}/{}/{}", self.dir_name(), f.name);
@@ -150,5 +172,18 @@ impl Download {
             ctx.request_repaint();
         });
         Self { size, progress, result, cancel }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_small_and_medium_are_downloadable() {
+        assert!(Size::Small.downloadable() && Size::Medium.downloadable());
+        assert!(!Size::Large.downloadable());
+        assert!(Size::Large.download(&|_| {}, &|| false).unwrap_err().to_string().contains("muscriptor-large.sh"));
+        assert_eq!(Size::Large.key(), "large");
     }
 }

@@ -176,6 +176,14 @@ impl SettingsDialog {
                         *action = Action::RemoveModel(size);
                     }
                 }
+                None if !size.downloadable() => {
+                    ui.vertical(|ui| {
+                        ui.weak("Not installed. Not hosted as ONNX: convert it with tools/muscriptor-large.sh");
+                        ui.weak("(needs a Hugging Face account), then reopen Settings. Files go in:");
+                        let dir: String = size.dir().map(|d| d.display().to_string()).unwrap_or_default();
+                        ui.label(RichText::new(dir).monospace().small());
+                    });
+                }
                 None => {
                     ui.weak("Not downloaded");
                     let btn = ui
