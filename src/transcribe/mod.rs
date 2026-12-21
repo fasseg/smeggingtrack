@@ -3,6 +3,7 @@
 mod fret;
 pub mod rhythm;
 mod score;
+pub mod tuning;
 
 use crate::mixer::{StemSet, STEM_NAMES};
 use crate::muscriptor::events::Note;
@@ -15,8 +16,11 @@ use score::{Part, PartKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tuning::Tuning;
 
 pub const FILE_NAME: &str = "MuScriptor transcription.gp5";
+/// Per-song tuning choice, next to the saved tab.
+pub const TUNING_FILE: &str = "tab.tuning";
 const GUITAR: [u8; 6] = [64, 59, 55, 50, 45, 40];
 const GUITAR_DROP_D: [u8; 6] = [64, 59, 55, 50, 45, 38];
 const BASS: [u8; 4] = [43, 38, 33, 28];
@@ -50,13 +54,23 @@ pub struct Status {
     pub result: Option<Result<Output>>,
 }
 
+/// What to transcribe and how to write it.
+#[derive(Clone)]
+pub struct Request {
+    pub size: Size,
+    pub tuning: Tuning,
+    /// (artist, title)
+    pub meta: (String, String),
+}
+
 pub struct Job {
     pub status: Arc<Mutex<Status>>,
     pub cancel: Arc<AtomicBool>,
 }
 
 impl Job {
-    pub fn spawn(set: Arc<StemSet>, size: Size, dir: PathBuf, meta: (String, String), ctx: eframe::egui::Context) -> Self {
+    /// `dir` is the song's cache dir: model notes are kept there, the tab is written there.
+    pub fn spawn(set: Arc<StemSet>, req: Request, dir: PathBuf, ctx: eframe::egui::Context) -> Self {
         let status: Arc<Mutex<Status>> = Arc::new(Mutex::new(Status::default()));
         let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
         let (st, cn) = (status.clone(), cancel.clone());
@@ -67,7 +81,7 @@ impl Job {
                 s.progress = p;
                 ctx.request_repaint();
             };
-            let res: Result<Output> = run(&set, size, &dir.join(FILE_NAME), &meta, &set_stage, &cn);
+            let res: Result<Output> = run(&set, &req, &dir, &dir.join(FILE_NAME), &set_stage, &cn);
             st.lock().unwrap().result = Some(res);
             ctx.request_repaint();
         });
@@ -102,9 +116,13 @@ fn gate(notes: Vec<Note>, audio: &[f32]) -> Vec<Note> {
         .collect()
 }
 
-fn tuning(spec: &Spec, notes: &[Note]) -> PartKind {
+fn strings(spec: &Spec, notes: &[Note], choice: Tuning) -> PartKind {
     if spec.drums {
         return PartKind::Drums;
+    }
+    let preset: Option<Vec<u8>> = if spec.name == "Bass" { choice.bass() } else { choice.guitar() };
+    if let Some(t) = preset {
+        return PartKind::Strings(t);
     }
     let low: u8 = notes.iter().map(|n| n.pitch).min().unwrap_or(127);
     let below = |p: u8| notes.iter().filter(|n| n.pitch < p).count() * 20 > notes.len();
@@ -116,21 +134,88 @@ fn tuning(spec: &Spec, notes: &[Note]) -> PartKind {
     })
 }
 
-/// Transcribe the stems and write a Guitar Pro 5 file to `out`.
-pub fn run(set: &StemSet, size: Size, out: &Path, meta: &(String, String), stage: &dyn Fn(&str, f32), cancel: &AtomicBool) -> Result<Output> {
-    anyhow::ensure!(size.installed(), "the MuScriptor model is not installed (⚙ Settings → Transcription)");
+fn notes_cache(dir: &Path, size: Size) -> PathBuf {
+    dir.join(format!("muscriptor-{}.notes", size.key()))
+}
+
+/// The model already ran for this song, so transcribing again needs no model.
+pub fn has_saved_notes(dir: &Path, size: Size) -> bool {
+    notes_cache(dir, size).is_file()
+}
+
+pub fn load_tuning(dir: &Path) -> Tuning {
+    std::fs::read_to_string(dir.join(TUNING_FILE)).ok().and_then(|s| Tuning::from_key(&s)).unwrap_or_default()
+}
+
+pub fn save_tuning(dir: &Path, t: Tuning) -> std::io::Result<()> {
+    std::fs::write(dir.join(TUNING_FILE), t.key())
+}
+
+/// Raw model notes per part: `part onset offset pitch program drum` per line.
+fn save_notes(path: &Path, parts: &[Vec<Note>]) -> Result<()> {
+    use std::fmt::Write as _;
+    let mut s: String = String::from("smeggingtrack-notes 1\n");
+    for (i, notes) in parts.iter().enumerate() {
+        for n in notes {
+            let _ = writeln!(s, "{i} {} {} {} {} {}", n.onset, n.offset, n.pitch, n.program, u8::from(n.drum));
+        }
+    }
+    let tmp: PathBuf = path.with_extension("notes.part");
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn load_notes(path: &Path) -> Option<Vec<Vec<Note>>> {
+    let text: String = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "smeggingtrack-notes 1" {
+        return None;
+    }
+    let mut parts: Vec<Vec<Note>> = vec![Vec::new(); SPECS.len()];
+    for line in lines {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [part, onset, offset, pitch, program, drum] = f[..] else { return None };
+        parts.get_mut(part.parse::<usize>().ok()?)?.push(Note {
+            onset: onset.parse().ok()?,
+            offset: offset.parse().ok()?,
+            pitch: pitch.parse().ok()?,
+            program: program.parse().ok()?,
+            drum: drum == "1",
+        });
+    }
+    Some(parts)
+}
+
+/// Transcribe the stems (or reuse the notes saved in `dir`) and write a Guitar Pro 5 file to `out`.
+pub fn run(set: &StemSet, req: &Request, dir: &Path, out: &Path, stage: &dyn Fn(&str, f32), cancel: &AtomicBool) -> Result<Output> {
     let cancelled = || cancel.load(Ordering::Relaxed);
-    stage("Loading MuScriptor", 0.0);
-    let mut model: Transcriber = Transcriber::new(size)?;
+    let cache: PathBuf = notes_cache(dir, req.size);
+    let raw: Vec<Vec<Note>> = match load_notes(&cache) {
+        Some(n) => n,
+        None => {
+            anyhow::ensure!(req.size.installed(), "the MuScriptor model is not installed (⚙ Settings → Transcription)");
+            stage("Loading MuScriptor", 0.0);
+            let mut model: Transcriber = Transcriber::new(req.size)?;
+            let mut raw: Vec<Vec<Note>> = Vec::new();
+            for (i, spec) in SPECS.iter().enumerate() {
+                let label: String = format!("Transcribing {} ({}/{})", spec.name.to_lowercase(), i + 1, SPECS.len());
+                stage(&label, 0.0);
+                let audio: Vec<f32> = stem_16k(set, spec)?;
+                let inst: Instruments<'_> = Instruments { groups: spec.groups, programs: spec.programs, drums: spec.drums };
+                raw.push(model.transcribe(&audio, &inst, &|p: f32| stage(&label, p), &cancelled)?);
+            }
+            if let Err(e) = save_notes(&cache, &raw) {
+                eprintln!("could not save transcription notes: {e:#}");
+            }
+            raw
+        }
+    };
     let mut found: Vec<(&Spec, Vec<Note>)> = Vec::new();
-    for (i, spec) in SPECS.iter().enumerate() {
-        let label: String = format!("Transcribing {} ({}/{})", spec.name.to_lowercase(), i + 1, SPECS.len());
-        stage(&label, 0.0);
-        let idx: usize = STEM_NAMES.iter().position(|n| *n == spec.stem).context("missing stem")?;
-        let audio: Vec<f32> = decode::mono_resampled(&set.stems[idx], SAMPLE_RATE)?;
-        let inst: Instruments<'_> = Instruments { groups: spec.groups, programs: spec.programs, drums: spec.drums };
-        let notes: Vec<Note> = model.transcribe(&audio, &inst, &|p: f32| stage(&label, p), &cancelled)?;
-        found.push((spec, gate(notes, &audio)));
+    for (spec, notes) in SPECS.iter().zip(raw) {
+        anyhow::ensure!(!cancelled(), "cancelled");
+        stage(&format!("Checking {}", spec.name.to_lowercase()), 1.0);
+        found.push((spec, gate(notes, &stem_16k(set, spec)?)));
     }
     stage("Building tab", 1.0);
     let onsets: Vec<Onset> = found
@@ -151,17 +236,22 @@ pub fn run(set: &StemSet, size: Size, out: &Path, meta: &(String, String), stage
         .filter(|(_, notes)| !notes.is_empty())
         .map(|(spec, notes)| Part {
             name: spec.name.into(),
-            kind: tuning(spec, notes),
+            kind: strings(spec, notes, req.tuning),
             notes: notes.iter().map(|n| (grid.slot(n.onset), grid.slot(n.offset), n.pitch)).collect(),
         })
         .collect();
-    let song = score::build(&meta.1, &meta.0, &grid, &parts);
+    let song = score::build(&req.meta.1, &req.meta.0, &grid, &parts);
     let bytes: Vec<u8> = song.write((5, 1, 0), None).map_err(|e| anyhow::anyhow!("writing Guitar Pro file: {e}"))?;
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(out, bytes)?;
     Ok(Output { path: out.to_path_buf(), offset: grid.start() })
+}
+
+fn stem_16k(set: &StemSet, spec: &Spec) -> Result<Vec<f32>> {
+    let idx: usize = STEM_NAMES.iter().position(|n| *n == spec.stem).context("missing stem")?;
+    decode::mono_resampled(&set.stems[idx], SAMPLE_RATE)
 }
 
 /// (artist, title) for the score header.
@@ -171,12 +261,19 @@ pub fn meta_for(path: &Path) -> (String, String) {
     (artist.unwrap_or_default(), title.unwrap_or(stem))
 }
 
-/// Headless: `--transcribe <audio> <out.gp5> [--medium] [--accept-model-license]`.
+/// Headless: `--transcribe <audio> <out.gp5> [--medium] [--tuning=<key>] [--accept-model-license]`.
 pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let pos: Vec<&std::ffi::OsString> = args.iter().filter(|a| !a.to_string_lossy().starts_with("--")).collect();
     let (Some(input), Some(out)) = (pos.first(), pos.get(1)) else {
-        anyhow::bail!("usage: smeggingtrack --transcribe <audio> <out.gp5> [--medium] [--accept-model-license]");
+        anyhow::bail!("usage: smeggingtrack --transcribe <audio> <out.gp5> [--medium] [--tuning=<key>] [--accept-model-license]");
+    };
+    let tuning: Tuning = match args.iter().find_map(|a| a.to_str()?.strip_prefix("--tuning=")) {
+        None => Tuning::Auto,
+        Some(k) => Tuning::from_key(k).with_context(|| {
+            let keys: Vec<&str> = Tuning::all().map(Tuning::key).collect();
+            format!("unknown tuning '{k}'; one of: {}", keys.join(", "))
+        })?,
     };
     let (input, out): (PathBuf, PathBuf) = (PathBuf::from(input), PathBuf::from(out));
     let size: Size = if flag("--medium") { Size::Medium } else { Size::Small };
@@ -200,9 +297,10 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
         size.download(&|p: f32| report("Downloading MuScriptor", p), &|| false)?;
     }
     let started: std::time::Instant = std::time::Instant::now();
-    let (set, _) = pipeline::run(&input, &report, &never)?;
+    let (set, dir) = pipeline::run(&input, &report, &never)?;
     let t_sep: f32 = started.elapsed().as_secs_f32();
-    let res: Output = run(&set, size, &out, &meta_for(&input), &report, &never)?;
+    let req: Request = Request { size, tuning, meta: meta_for(&input) };
+    let res: Output = run(&set, &req, &dir, &out, &report, &never)?;
     eprintln!(
         "done: separation {t_sep:.1}s, transcription {:.1}s ({:.1}s of audio), tab offset {:.2}s -> {}",
         started.elapsed().as_secs_f32() - t_sep,
@@ -215,6 +313,25 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notes_cache_roundtrip_and_tuning_choice() {
+        use super::*;
+        let dir: PathBuf = std::env::temp_dir().join("smeggingtrack-notes-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = |onset: f64, pitch: u8, drum: bool| Note { onset, offset: onset + 0.25, pitch, program: if drum { 0 } else { 29 }, drum };
+        let parts: Vec<Vec<Note>> = vec![vec![n(0.5, 40, false), n(1.0, 47, false)], vec![n(0.5, 28, false)], vec![n(0.5, 36, true)]];
+        let path: PathBuf = notes_cache(&dir, Size::Small);
+        save_notes(&path, &parts).unwrap();
+        assert_eq!(load_notes(&path), Some(parts.clone()));
+        assert!(has_saved_notes(&dir, Size::Small) && !has_saved_notes(&dir, Size::Medium));
+        let c: Tuning = Tuning::from_key("c-standard").unwrap();
+        assert!(matches!(strings(&SPECS[0], &parts[0], c), PartKind::Strings(t) if t == vec![60, 55, 51, 46, 41, 36]));
+        assert!(matches!(strings(&SPECS[1], &parts[1], c), PartKind::Strings(t) if t == vec![39, 34, 29, 24]));
+        assert!(matches!(strings(&SPECS[1], &parts[1], Tuning::Auto), PartKind::Strings(t) if t == BASS.to_vec()));
+        save_tuning(&dir, c).unwrap();
+        assert_eq!(load_tuning(&dir), c);
+    }
+
     /// Model on an unseparated file: `MUSCRIPTOR_WAV=song.wav cargo test raw_model -- --ignored --nocapture`.
     #[test]
     #[ignore]

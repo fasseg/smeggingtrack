@@ -7,6 +7,7 @@ use crate::store;
 use crate::tab::load::{is_tab_file, TAB_EXT};
 use crate::tab::view::TabView;
 use crate::tab::{TabDoc, TrackKind};
+use crate::transcribe::tuning::Tuning;
 use crate::{tab, transcribe};
 use eframe::egui::{self, Button, Color32, DragValue, ProgressBar, RichText, Slider};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ pub struct App {
     model: muscriptor::Settings,
     download: Option<Download>,
     transcription: Option<transcribe::Job>,
+    /// Guitar/bass tuning for transcribing the current song.
+    tuning: Tuning,
 }
 
 #[derive(Default)]
@@ -75,6 +78,7 @@ impl App {
             model: muscriptor::Settings::default(),
             download: None,
             transcription: None,
+            tuning: Tuning::Auto,
         };
         let (tabs, songs): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_tab_file(p));
         if let Some(p) = songs.into_iter().last() {
@@ -110,6 +114,7 @@ impl App {
         self.message = None;
         self.tabs = Tabs::default();
         self.cancel_transcription();
+        self.tuning = Tuning::Auto;
         self.job = Some(Job::spawn(path, ctx.clone()));
     }
 
@@ -185,13 +190,26 @@ impl App {
 
     fn start_transcription(&mut self) {
         let (Some((input, set)), Some(dir)) = (&self.track, &self.song_dir) else { return };
-        if !self.model.size.installed() {
+        if !self.model.size.installed() && !transcribe::has_saved_notes(dir, self.model.size) {
             self.message = Some(("Download the MuScriptor model in ⚙ Settings → Transcription first.".into(), true));
             self.open_settings();
             return;
         }
-        let meta: (String, String) = transcribe::meta_for(input);
-        self.transcription = Some(transcribe::Job::spawn(set.clone(), self.model.size, dir.clone(), meta, self.ctx.clone()));
+        let req: transcribe::Request = transcribe::Request { size: self.model.size, tuning: self.tuning, meta: transcribe::meta_for(input) };
+        self.transcription = Some(transcribe::Job::spawn(set.clone(), req, dir.clone(), self.ctx.clone()));
+    }
+
+    /// Remember the tuning; re-finger a loaded transcription right away (the model notes are cached).
+    fn set_tuning(&mut self, t: Tuning) {
+        self.tuning = t;
+        if let Some(dir) = &self.song_dir
+            && let Err(e) = transcribe::save_tuning(dir, t)
+        {
+            self.message = Some((format!("Could not remember the tuning: {e}"), true));
+        }
+        if self.tabs.name == transcribe::FILE_NAME && self.transcription.is_none() {
+            self.start_transcription();
+        }
     }
 
     fn poll_transcription(&mut self) {
@@ -253,6 +271,7 @@ impl App {
                     self.mixer.set_stems(Some(set.clone()));
                     self.track = Some((input, set));
                     self.seek_pos = 0.0;
+                    self.tuning = transcribe::load_tuning(&dir);
                     self.song_dir = Some(dir);
                     if self.tabs.pending.is_some() {
                         self.persist_tab();
@@ -389,6 +408,20 @@ impl App {
                 .on_disabled_hover_text("Open a song first");
             if btn.clicked() {
                 self.start_transcription();
+            }
+            let mut tuning: Tuning = self.tuning;
+            egui::ComboBox::from_id_salt("tuning")
+                .selected_text(format!("Tuning: {}", tuning.name()))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for t in Tuning::all() {
+                        ui.selectable_value(&mut tuning, t, t.label());
+                    }
+                })
+                .response
+                .on_hover_text("Guitar and bass tuning for 🎼 Transcribe; remembered per song");
+            if tuning != self.tuning {
+                self.set_tuning(tuning);
             }
             if let Some(job) = &self.transcription {
                 let (stage, p): (String, f32) = {

@@ -324,6 +324,9 @@ fn transcription_shots() {
     h.until(&mut app, 600, |a| a.transcription.is_none());
     assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.message);
     h.shot(&mut app, &out.join("transcribed.png"));
+    app.set_tuning(crate::transcribe::tuning::Tuning::from_key("c-standard").unwrap());
+    h.until(&mut app, 60, |a| a.transcription.is_none());
+    h.shot(&mut app, &out.join("transcribed-c-standard.png"));
     app.settings = Some(SettingsDialog::new(&app.audio, &app.model));
     h.shot(&mut app, &out.join("settings-transcription.png"));
 }

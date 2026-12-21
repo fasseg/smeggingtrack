@@ -44,6 +44,11 @@ impl Size {
         }
     }
 
+    /// Stable id for file names.
+    pub fn key(self) -> &'static str {
+        self.dir_name()
+    }
+
     fn dir_name(self) -> &'static str {
         match self {
             Size::Small => "small",

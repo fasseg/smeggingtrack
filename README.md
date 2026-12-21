@@ -156,7 +156,7 @@ time. It is cached in `~/.cache/ort.pyke.io`.
 smeggingtrack [song] [tab]                  # open a song and/or a tab file
 smeggingtrack --separate <input> <outdir>   # headless: write the six stem WAVs
 smeggingtrack --list-devices                # list audio systems and output devices
-smeggingtrack --transcribe <song> <out.gp5> [--medium] [--accept-model-license]
+smeggingtrack --transcribe <song> <out.gp5> [--medium] [--tuning=c-standard] [--accept-model-license]
                                             # headless: separate + transcribe to Guitar Pro 5
 ```
 
@@ -178,8 +178,15 @@ is not bundled:
 2. Tick **I accept CC BY-NC 4.0 and these conditions** and press **⬇ Download**. The files come
    from [`fpp-ableton/muscriptor-onnx`](https://huggingface.co/fpp-ableton/muscriptor-onnx)
    (pinned revision, SHA256-verified). No Hugging Face account is needed.
-3. Load a song and press **🎼 Transcribe**. The result replaces the current tab, is saved with
-   the song like any other tab, and its offset is set to the first detected downbeat.
+3. Load a song, pick its **Tuning** next to the button, and press **🎼 Transcribe**. The result
+   replaces the current tab, is saved with the song like any other tab, and its offset is set
+   to the first detected downbeat.
+
+**Tunings.** Auto (E standard, or drop D / 5-string bass when the notes go that low), E♭, D, C♯,
+C and B standard, their drop variants (drop D down to drop A), DADGAD, Open G and Open D. The
+bass gets the matching 4-string tuning. The choice is remembered per song. The model's notes are
+saved with the song, so switching the tuning re-fingers the transcription within a second, without
+running the model again.
 
 How it works:
 
@@ -190,8 +197,8 @@ How it works:
 - A beat grid is estimated from the onsets (tempo by autocorrelation, beats by dynamic
   programming, downbeat from kick and bass emphasis). Notes are quantized to sixteenths in 4/4.
   The tempo map follows the song, so the tab stays in sync with playback.
-- Guitar (standard or drop-D) and bass (4- or 5-string) notes get string and fret positions
-  that keep the hand in one place and avoid wide stretches.
+- Guitar and bass notes get string and fret positions in the chosen tuning that keep the hand in
+  one place and avoid wide stretches. Notes below the lowest string are moved up an octave.
 
 **License of the model.** The MuScriptor weights are licensed
 [CC BY-NC 4.0](https://huggingface.co/fpp-ableton/muscriptor-onnx/blob/main/NOTICE.md), for
@@ -203,7 +210,7 @@ ship the weights.
 
 | What | Where |
 | --- | --- |
-| Separated stems, saved tab, tab offset | `~/.cache/smeggingtrack/<sha256 of song>/` |
+| Separated stems, saved tab, tab offset and tuning, transcribed notes | `~/.cache/smeggingtrack/<sha256 of song>/` |
 | Model, if not packaged | `~/.local/share/smeggingtrack/htdemucs_6s.onnx` (downloaded on first run, SHA256-verified) |
 | Packaged model | `/usr/share/smeggingtrack/` (Arch), `/app/share/smeggingtrack/` (Flatpak) |
 | MuScriptor model (optional) | `~/.local/share/smeggingtrack/muscriptor/{small,medium}/` |
