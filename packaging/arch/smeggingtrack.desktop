@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SmeggingTrack
+Comment=Create backing tracks by splitting songs into stems
+Exec=smeggingtrack %f
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+MimeType=audio/x-wav;audio/wav;audio/mpeg;audio/flac;audio/x-flac;

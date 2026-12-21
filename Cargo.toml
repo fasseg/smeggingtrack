@@ -1,0 +1,34 @@
+[package]
+name = "smeggingtrack"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Backing track creator with HT-Demucs stem separation"
+
+[dependencies]
+ort = "=2.0.0-rc.15"
+symphonia = { version = "0.6.1", features = ["mp3"] }
+rubato = "5.1.1"
+cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio"] }
+eframe = { version = "0.38.1", features = ["persistence"] }
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+serde = { version = "1.0.230", features = ["derive"] }
+rfd = "0.18.0"
+hound = "3.5.1"
+ureq = "3.6.0"
+sha2 = "0.11.3"
+anyhow = "1.0.105"
+dirs = "7.0.0"
+guitarpro = "0.6.3"
+roxmltree = "0.21.3"
+quick-xml = { version = "0.42", features = ["serialize"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+open = "5.4.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2

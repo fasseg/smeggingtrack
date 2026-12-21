@@ -1,0 +1,112 @@
+//! HT-Demucs 6-stem ONNX model: locate/download and run.
+
+use crate::separate::{N_STEMS, SEGMENT};
+use anyhow::{anyhow, Context, Result};
+use ort::environment::Environment;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::TensorRef;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const MODEL_FILE: &str = "htdemucs_6s.onnx";
+const MODEL_URL: &str = "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx";
+const MODEL_SHA256: &str = "48f8e84945579f8ab340e083339e9221e03785dbe733a52c388200b6d3ca779a";
+const SYSTEM_MODEL: &str = "/usr/share/smeggingtrack/htdemucs_6s.onnx";
+
+fn user_model_path() -> Result<PathBuf> {
+    Ok(dirs::data_dir().context("no data dir")?.join("smeggingtrack").join(MODEL_FILE))
+}
+
+/// Returns a usable model path, downloading it on first run.
+pub fn ensure_model(progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("SMEGGINGTRACK_MODEL").map(PathBuf::from) {
+        return Ok(p);
+    }
+    let system: &Path = Path::new(SYSTEM_MODEL);
+    if system.is_file() {
+        return Ok(system.to_path_buf());
+    }
+    let dest: PathBuf = user_model_path()?;
+    if dest.is_file() {
+        return Ok(dest);
+    }
+    std::fs::create_dir_all(dest.parent().context("bad model path")?)?;
+    let part: PathBuf = dest.with_extension("onnx.part");
+    download(&part, progress, cancelled).inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    std::fs::rename(&part, &dest)?;
+    Ok(dest)
+}
+
+fn download(dest: &Path, progress: &dyn Fn(f32), cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let mut resp = ureq::get(MODEL_URL).header("Accept-Encoding", "identity").call().context("model download")?;
+    let total: Option<u64> = resp.body().content_length();
+    let mut reader = resp.body_mut().as_reader();
+    let mut file: std::io::BufWriter<std::fs::File> = std::io::BufWriter::new(std::fs::File::create(dest)?);
+    let mut hasher: Sha256 = Sha256::new();
+    let mut buf: Vec<u8> = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        anyhow::ensure!(!cancelled(), "cancelled");
+        let n: usize = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        if let Some(t) = total {
+            progress(done as f32 / t as f32);
+        }
+    }
+    file.flush()?;
+    let hex: String = hasher.finalize().iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    anyhow::ensure!(hex == MODEL_SHA256, "model checksum mismatch ({hex})");
+    Ok(())
+}
+
+fn environment() -> Result<Environment> {
+    static ENV: OnceLock<Environment> = OnceLock::new();
+    if let Some(e) = ENV.get() {
+        return Ok(e.clone());
+    }
+    let env: Environment = ort::init().with_name("smeggingtrack").build()?;
+    Ok(ENV.get_or_init(|| env).clone())
+}
+
+pub struct Separator {
+    session: Session,
+}
+
+impl Separator {
+    pub fn new(model: &Path) -> Result<Self> {
+        let threads: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let env: Environment = environment()?;
+        let session: Session = Session::builder(&env)?
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .map_err(ort::Error::<()>::from)?
+            .with_intra_threads(threads)
+            .map_err(ort::Error::<()>::from)?
+            .commit_from_file(model)
+            .with_context(|| format!("loading model {}", model.display()))?;
+        Ok(Self { session })
+    }
+
+    /// Planar [2*SEGMENT] chunk → planar [N_STEMS*2*SEGMENT] stems.
+    pub fn infer(&mut self, chunk: &[f32]) -> Result<Vec<f32>> {
+        let input: TensorRef<'_, f32> = TensorRef::from_array_view(([1usize, 2, SEGMENT], chunk))?;
+        let outputs = self.session.run(ort::inputs!["mix" => input])?;
+        let stems = outputs.get("stems").ok_or_else(|| anyhow!("model has no 'stems' output"))?;
+        let (_shape, data): (&ort::value::Shape, &[f32]) = stems.try_extract_tensor::<f32>()?;
+        anyhow::ensure!(data.len() == N_STEMS * 2 * SEGMENT, "unexpected output size {}", data.len());
+        Ok(data.to_vec())
+    }
+}

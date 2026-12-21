@@ -1,0 +1,35 @@
+# Maintainer: you
+pkgname=smeggingtrack
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Backing track creator: split songs into stems (HT-Demucs 6s) and mix them"
+arch=('x86_64')
+license=('MIT')
+depends=('alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader' 'dbus')
+optdepends=('xdg-desktop-portal: native file dialogs'
+            'zenity: fallback file dialogs')
+makedepends=('cargo' 'pkgconf' 'clang')
+options=('!lto')
+source=("htdemucs_6s.onnx::https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx"
+        "smeggingtrack.desktop")
+noextract=('htdemucs_6s.onnx')
+sha256sums=('48f8e84945579f8ab340e083339e9221e03785dbe733a52c388200b6d3ca779a'
+            'SKIP')
+
+_srcroot="$(realpath "$startdir/../..")"
+
+prepare() {
+  cd "$_srcroot"
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$_srcroot"
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --frozen --release
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/smeggingtrack" "$pkgdir/usr/bin/smeggingtrack"
+  install -Dm644 "$srcdir/htdemucs_6s.onnx" "$pkgdir/usr/share/smeggingtrack/htdemucs_6s.onnx"
+  install -Dm644 "$srcdir/smeggingtrack.desktop" "$pkgdir/usr/share/applications/smeggingtrack.desktop"
+}
