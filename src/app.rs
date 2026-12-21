@@ -23,6 +23,7 @@ const PARTS_KEY: &str = "transcribe_parts";
 const NOTATION_KEY: &str = "notation_view";
 const APPEARANCE_KEY: &str = "appearance";
 const RECENT_KEY: &str = "recent_songs";
+const DEVICE_KEY: &str = "compute_device";
 const MAX_RECENT: usize = 8;
 const AUDIO_EXT: [&str; 3] = ["wav", "mp3", "flac"];
 
@@ -61,6 +62,9 @@ pub struct App {
     recent: Vec<PathBuf>,
     /// Height of the bottom bar, kept free of notices.
     bottom_h: f32,
+    device: crate::compute::Device,
+    /// Loaded once, when Settings first opens.
+    runtime: Option<Result<crate::compute::RuntimeInfo, String>>,
 }
 
 #[derive(Default)]
@@ -83,6 +87,8 @@ impl App {
         app.notation = cc.storage.and_then(|s| eframe::get_value(s, NOTATION_KEY)).unwrap_or_default();
         app.appearance = cc.storage.and_then(|s| eframe::get_value(s, APPEARANCE_KEY)).unwrap_or_default();
         app.recent = cc.storage.and_then(|s| eframe::get_value(s, RECENT_KEY)).unwrap_or_default();
+        app.device = cc.storage.and_then(|s| eframe::get_value(s, DEVICE_KEY)).unwrap_or_default();
+        crate::compute::set_preference(app.device);
         app
     }
 
@@ -117,6 +123,8 @@ impl App {
             applied: None,
             recent: Vec::new(),
             bottom_h: 0.0,
+            device: crate::compute::Device::default(),
+            runtime: None,
         };
         let (tabs, songs): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| is_tab_file(p));
         if let Some(p) = songs.into_iter().last() {
@@ -350,6 +358,9 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        if self.runtime.is_none() {
+            self.runtime = Some(crate::compute::runtime_info().map_err(|e| format!("{e:#}")));
+        }
         if self.settings.is_none() {
             self.settings = Some(SettingsDialog::new(&self.audio, &self.model));
         }
@@ -378,6 +389,10 @@ impl App {
                     self.track = Some((input, set));
                     self.seek_pos = 0.0;
                     self.tuning = transcribe::load_tuning(&dir);
+                    if let Some(why) = crate::compute::take_fallback() {
+                        let first: &str = why.lines().next().unwrap_or_default();
+                        self.toast(format!("Separated on the CPU because the GPU backend failed: {first}. Details in Settings → Processing."), Kind::Error);
+                    }
                     self.song_dir = Some(dir);
                     if self.tabs.pending.is_some() {
                         self.persist_tab();
@@ -841,6 +856,7 @@ impl eframe::App for App {
         eframe::set_value(storage, NOTATION_KEY, &self.notation);
         eframe::set_value(storage, APPEARANCE_KEY, &self.appearance);
         eframe::set_value(storage, RECENT_KEY, &self.recent);
+        eframe::set_value(storage, DEVICE_KEY, &self.device);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -881,6 +897,9 @@ impl App {
                     download: self.download.as_ref().map(|d| (d.size, *d.progress.lock().unwrap())),
                     themes: &self.themes,
                     appearance: &self.appearance,
+                    device: self.device,
+                    runtime: self.runtime.as_ref(),
+                    last: crate::compute::last_separation(),
                 };
                 dlg.show(ctx, &view)
             }
@@ -893,6 +912,10 @@ impl App {
                 }
             }
             Action::Model(m) => self.model = m,
+            Action::Device(d) => {
+                self.device = d;
+                crate::compute::set_preference(d);
+            }
             Action::Appearance(a) => self.appearance = a,
             Action::ReloadThemes => {
                 self.themes = Themes::load();

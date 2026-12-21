@@ -1,4 +1,5 @@
 mod app;
+mod compute;
 mod decode;
 mod engine;
 mod mixer;
@@ -42,6 +43,22 @@ fn main() -> eframe::Result {
             match player::output_devices(Some(&host)) {
                 Ok(devs) => devs.iter().for_each(|(id, name)| println!("  {name}  ({id})")),
                 Err(e) => println!("  error: {e:#}"),
+            }
+        }
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|a| a == "--compute-info") {
+        match compute::runtime_info() {
+            Ok(i) => {
+                println!("{}", i.summary());
+                println!("GPU backends: {}", if i.backends.is_empty() { "none".to_owned() } else { i.backends.join(", ") });
+                if i.backends.is_empty() {
+                    println!("{}", compute::gpu_hint());
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
             }
         }
         return Ok(());

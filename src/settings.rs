@@ -1,5 +1,6 @@
 //! Settings dialog: audio output, the optional MuScriptor model, and appearance. Changes apply at once.
 
+use crate::compute::{self, Device, Placement, RuntimeInfo};
 use crate::muscriptor::model::Decoding;
 use crate::muscriptor::{self, Size};
 use crate::player::{self, AudioSettings, StreamInfo};
@@ -17,6 +18,7 @@ const SWATCH: Vec2 = Vec2::new(168.0, 58.0);
 pub enum Action {
     None,
     Audio(AudioSettings),
+    Device(Device),
     Model(muscriptor::Settings),
     Appearance(Appearance),
     ReloadThemes,
@@ -31,6 +33,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Audio,
+    Processing,
     Transcription,
     Appearance,
 }
@@ -43,6 +46,10 @@ pub struct View<'a> {
     pub download: Option<(Size, f32)>,
     pub themes: &'a Themes,
     pub appearance: &'a Appearance,
+    pub device: Device,
+    /// Loaded ONNX Runtime, or why it couldn't be loaded.
+    pub runtime: Option<&'a Result<RuntimeInfo, String>>,
+    pub last: Option<Placement>,
 }
 
 pub struct SettingsDialog {
@@ -89,6 +96,7 @@ impl SettingsDialog {
                 ui.horizontal(|ui| {
                     for (s, sym, label) in [
                         (Section::Audio, icon::SPEAKER_HIGH, "Audio"),
+                        (Section::Processing, icon::CPU, "Processing"),
                         (Section::Transcription, icon::MUSIC_NOTES, "Transcription"),
                         (Section::Appearance, icon::PALETTE, "Appearance"),
                     ] {
@@ -99,6 +107,7 @@ impl SettingsDialog {
                 ui.add_space(4.0);
                 match self.section {
                     Section::Audio => self.audio_section(ui, v, &mut action),
+                    Section::Processing => processing_section(ui, v, &mut action),
                     Section::Transcription => {
                         let before: muscriptor::Settings = self.model.clone();
                         self.model_section(ui, v.download, &mut action);
@@ -325,6 +334,68 @@ impl SettingsDialog {
         });
         ui.weak(RichText::new(muscriptor::CREDIT).small());
     }
+}
+
+fn processing_section(ui: &mut egui::Ui, v: &View<'_>, action: &mut Action) {
+    let p: Arc<Palette> = theme::palette(ui.ctx());
+    let (warn, err): (Color32, Color32) = (p.warning.into(), p.error.into());
+    Grid::new("processing").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        ui.label("Stem separation");
+        let mut d: Device = v.device;
+        ComboBox::from_id_salt("device").width(VALUE_WIDTH).selected_text(d.label()).show_ui(ui, |ui| {
+            for x in Device::ALL {
+                ui.selectable_value(&mut d, x, x.label());
+            }
+        })
+        .response
+        .on_hover_text("Applies to the next separation. SMEGGINGTRACK_DEVICE=auto|gpu|cpu overrides it.");
+        if d != v.device {
+            *action = Action::Device(d);
+        }
+        ui.end_row();
+
+        ui.label("ONNX Runtime");
+        ui.vertical(|ui| {
+            ui.set_max_width(VALUE_WIDTH);
+            match v.runtime {
+                None => {
+                    ui.spinner();
+                }
+                Some(Err(e)) => {
+                    theme::icon_label(ui, icon::WARNING, e.clone(), err);
+                }
+                Some(Ok(info)) => {
+                    ui.add(egui::Label::new(info.summary()).wrap());
+                    if info.backends.is_empty() {
+                        theme::icon_label(ui, icon::INFO, compute::gpu_hint(), warn);
+                    }
+                }
+            }
+        });
+        ui.end_row();
+
+        ui.label("Last separation");
+        ui.vertical(|ui| {
+            ui.set_max_width(VALUE_WIDTH);
+            match &v.last {
+                None => {
+                    ui.weak("none yet (cached songs don't run the model)");
+                }
+                Some(pl) => {
+                    let col: Color32 = if pl.gpu { p.success.into() } else { p.text.into() };
+                    theme::icon_label(ui, if pl.gpu { icon::LIGHTNING } else { icon::CPU }, format!("ran on the {}", pl.backend), col);
+                    if let Some(n) = &pl.note {
+                        theme::icon_label(ui, icon::WARNING, n.clone(), warn);
+                    }
+                }
+            }
+        });
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    let dim = |t: &str| egui::Label::new(RichText::new(t).color(Color32::from(p.text_dim))).wrap();
+    ui.add(dim("The first separation on an AMD GPU compiles the model for it, which can take a few minutes. The result is kept in ~/.cache/smeggingtrack/migraphx, so later songs start right away."));
+    ui.add(dim("Transcription (MuScriptor) runs on the CPU: its decoder changes shape every step, which the GPU backends would recompile each time."));
 }
 
 fn appearance_section(ui: &mut egui::Ui, v: &View<'_>, action: &mut Action) {

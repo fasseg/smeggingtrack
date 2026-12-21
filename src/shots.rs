@@ -305,9 +305,11 @@ fn shots() {
 
     // 4. Settings, one shot per section.
     app.tabs.view.tracks = vec![0, 1, 2];
+    app.runtime = Some(crate::compute::runtime_info().map_err(|e| format!("{e:#}")));
     for (section, name) in [
         (crate::settings::Section::Appearance, "settings.png"),
         (crate::settings::Section::Audio, "settings-audio.png"),
+        (crate::settings::Section::Processing, "settings-processing.png"),
         (crate::settings::Section::Transcription, "settings-transcription.png"),
     ] {
         let mut dlg: SettingsDialog = SettingsDialog::new(&app.audio, &app.model);

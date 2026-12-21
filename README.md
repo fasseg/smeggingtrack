@@ -24,6 +24,7 @@
   - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Transcription (MuScriptor)](#transcription-muscriptor)
 - [Themes](#themes)
+- [GPU acceleration](#gpu-acceleration)
 - [Configuration and data locations](#configuration-and-data-locations)
 - [Supported formats](#supported-formats)
 - [Limitations](#limitations)
@@ -112,6 +113,9 @@ makepkg -si
 
 The package bundles the separation model (about 258 MB, SHA256-verified), so nothing is
 downloaded on first run.
+It uses the system's ONNX Runtime: pacman asks which `onnxruntime` provider to install. Pick
+`onnxruntime-rocm` or `onnxruntime-cuda` to separate on the GPU (see
+[GPU acceleration](#gpu-acceleration)), or `onnxruntime-cpu`.
 
 ### Flatpak
 
@@ -152,6 +156,11 @@ cargo build --release
 
 The `ort` crate downloads a prebuilt, hash-verified ONNX Runtime from `cdn.pyke.io` at build
 time. It is cached in `~/.cache/ort.pyke.io`.
+That build runs on the CPU. To use the system's ONNX Runtime and its GPU backends instead:
+
+```sh
+cargo build --release --no-default-features --features system-ort
+```
 
 ## Usage
 
@@ -176,6 +185,7 @@ time. It is cached in `~/.cache/ort.pyke.io`.
 smeggingtrack [song] [tab]                  # open a song and/or a tab file
 smeggingtrack --separate <input> <outdir>   # headless: write the six stem WAVs
 smeggingtrack --list-devices                # list audio systems and output devices
+smeggingtrack --compute-info                # ONNX Runtime in use and its GPU backends
 smeggingtrack --transcribe <song> <out.gp5> [--medium|--large] [--source=mix] [--beam=4] [--cfg=2]
               [--tuning=c-standard] [--parts=guitar,drums] [--accept-model-license]
                                             # headless: separate + transcribe to Guitar Pro 5
@@ -301,6 +311,32 @@ guitar = "#7ee787"
 Colours are `"#rrggbb"`. A file with a typo or an unknown key is listed with the error under
 **Theme files** in the settings, and the other themes still load.
 
+## GPU acceleration
+
+Stem separation can run on the GPU through ONNX Runtime's MIGraphX (AMD) or CUDA (NVIDIA)
+backends. This needs the Arch package, or a source build with `--features system-ort`, which
+loads the system's ONNX Runtime at run time instead of linking a CPU-only one in. Which runtime
+you install decides the device:
+
+| GPU | Install | Backend |
+| --- | --- | --- |
+| AMD with ROCm support (e.g. RX 7800 XT) | `onnxruntime-rocm` (pulls in ROCm, about 9 GB) | MIGraphX |
+| NVIDIA | `onnxruntime-cuda` | CUDA |
+| none | `onnxruntime-cpu` | CPU |
+
+Check what was found with `smeggingtrack --compute-info`. **Settings → Processing** picks
+**Auto** (GPU if it works, else CPU, with a notice saying why), **GPU only** (fail with the
+reason instead) or **CPU only**, and shows where the last separation ran. The environment variable
+`SMEGGINGTRACK_DEVICE=auto|gpu|cpu` overrides the setting.
+
+The first separation on an AMD GPU compiles the model for it, which can take a few minutes. The
+result is cached in `~/.cache/smeggingtrack/migraphx/`, and recompiled automatically after a
+ROCm update makes it unusable.
+
+Transcription (MuScriptor) always runs on the CPU: its decoder changes tensor shapes on every
+step, which MIGraphX would recompile each time. The Flatpak uses the CPU, since it bundles its
+own runtime.
+
 ## Configuration and data locations
 
 | What | Where |
@@ -309,6 +345,7 @@ Colours are `"#rrggbb"`. A file with a typo or an unknown key is listed with the
 | Model, if not packaged | `~/.local/share/smeggingtrack/htdemucs_6s.onnx` (downloaded on first run, SHA256-verified) |
 | Packaged model | `/usr/share/smeggingtrack/` (Arch), `/app/share/smeggingtrack/` (Flatpak) |
 | MuScriptor model (optional) | `~/.local/share/smeggingtrack/muscriptor/{small,medium,large}/` |
+| Models compiled for an AMD GPU | `~/.cache/smeggingtrack/migraphx/` |
 | Window, audio, transcription and appearance settings, recent songs | eframe storage in `~/.local/share/smeggingtrack/` |
 | Your themes | `~/.config/smeggingtrack/themes/*.toml` |
 
@@ -328,8 +365,8 @@ Set `SMEGGINGTRACK_MODEL=/path/to/htdemucs_6s.onnx` to use a different separatio
 
 ## Limitations
 
-- **CPU only.** Separation runs at about 0.65× real time on 8 cores, so a 4-minute song takes
-  around 2.5 minutes. There is no GPU acceleration yet.
+- **Separation on the CPU is slow.** About 0.65× real time on 8 cores, so a 4-minute song takes
+  around 2.5 minutes. See [GPU acceleration](#gpu-acceleration); its speed-up hasn't been measured yet.
 - **Drums in MuseScore and MusicXML files are not imported.** Use Guitar Pro files for drum parts.
 - **Guitar Pro 8 audio sync points are not used.** Align the tab with the offset control instead.
 - **Notation is simplified.** No key signatures (everything is spelled with sharps), beams and

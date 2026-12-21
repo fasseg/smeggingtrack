@@ -59,13 +59,13 @@ pub fn run(path: &Path, set_stage: &dyn Fn(&str, f32), cancel: &AtomicBool) -> R
     anyhow::ensure!(!mix[0].is_empty(), "file contains no audio");
 
     set_stage("Loading model", 0.0);
-    let mut sep: engine::Separator = engine::Separator::new(&model)?;
-
-    set_stage("Separating stems", 0.0);
+    let (mut sep, placement) = engine::Separator::new(&model, &|s: &str| set_stage(s, 0.0))?;
+    let label: String = format!("Separating stems on the {}", placement.backend);
+    set_stage(&label, 0.0);
     let set: StemSet = separate::separate(
         &mix,
         |chunk: &[f32]| sep.infer(chunk),
-        |p: f32| set_stage("Separating stems", p),
+        |p: f32| set_stage(&label, p),
         || cancel.load(Ordering::Relaxed),
     )?;
 

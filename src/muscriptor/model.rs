@@ -2,9 +2,7 @@
 
 use super::events::{self, Tracker, EOS, VOCAB};
 use super::Size;
-use crate::engine;
 use anyhow::{anyhow, Context, Result};
-use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorRef};
 use std::path::Path;
@@ -51,15 +49,9 @@ pub struct Transcriber {
     batched: bool,
 }
 
+/// CPU: the decoder's shapes change every step, which GPU graph compilers would recompile.
 fn session(path: &Path) -> Result<Session> {
-    let threads: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    Session::builder(&engine::environment()?)?
-        .with_optimization_level(GraphOptimizationLevel::All)
-        .map_err(ort::Error::<()>::from)?
-        .with_intra_threads(threads)
-        .map_err(ort::Error::<()>::from)?
-        .commit_from_file(path)
-        .with_context(|| format!("loading model {}", path.display()))
+    crate::compute::cpu_session(path)
 }
 
 fn take(out: &mut SessionOutputs<'_>, name: &str) -> Result<DynValue> {
@@ -512,6 +504,11 @@ mod tests {
 
     #[test]
     fn gather_rows_reorders_the_batch_axis() {
+        // The system-ort build needs an installed runtime (e.g. LD_LIBRARY_PATH=…).
+        if let Err(e) = crate::engine::environment() {
+            eprintln!("skipped, no ONNX Runtime: {e:#}");
+            return;
+        }
         // [L=2, R=3, T=1, H=1, Dh=2]: value = 100·layer + 10·row + i
         let data: Vec<f32> = (0..2).flat_map(|l| (0..3).flat_map(move |r| (0..2).map(move |i| (100 * l + 10 * r + i) as f32))).collect();
         let v: DynValue = Tensor::from_array(([2usize, 3, 1, 1, 2], data)).unwrap().into_dyn();

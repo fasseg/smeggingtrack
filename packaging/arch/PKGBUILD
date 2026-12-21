@@ -5,8 +5,11 @@ pkgrel=1
 pkgdesc="Backing track creator: split songs into stems (HT-Demucs 6s) and mix them"
 arch=('x86_64')
 license=('MIT' 'OFL-1.1')
-depends=('alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader' 'dbus')
-optdepends=('xdg-desktop-portal: native file dialogs'
+# onnxruntime is provided by onnxruntime-cpu, onnxruntime-rocm (AMD GPU) or onnxruntime-cuda (NVIDIA GPU).
+depends=('alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader' 'dbus' 'onnxruntime>=1.31')
+optdepends=('onnxruntime-rocm: stem separation on AMD GPUs (MIGraphX), instead of onnxruntime-cpu'
+            'onnxruntime-cuda: stem separation on NVIDIA GPUs, instead of onnxruntime-cpu'
+            'xdg-desktop-portal: native file dialogs'
             'zenity: fallback file dialogs')
 makedepends=('cargo' 'pkgconf' 'clang')
 options=('!lto' '!debug')
@@ -25,7 +28,8 @@ prepare() {
 
 build() {
   cd "$_srcroot"
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --frozen --release
+  # The system ONNX Runtime, loaded at run time, so the installed package decides CPU or GPU.
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --frozen --release --no-default-features --features system-ort
 }
 
 package() {

@@ -3,7 +3,6 @@
 use crate::separate::{N_STEMS, SEGMENT};
 use anyhow::{anyhow, Context, Result};
 use ort::environment::Environment;
-use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
@@ -90,8 +89,34 @@ pub fn environment() -> Result<Environment> {
     if let Some(e) = ENV.get() {
         return Ok(e.clone());
     }
-    let env: Environment = ort::init().with_name("smeggingtrack").build()?;
+    let env: Environment = builder()?.with_name("smeggingtrack").build()?;
     Ok(ENV.get_or_init(|| env).clone())
+}
+
+/// The bundled runtime is linked in.
+#[cfg(not(feature = "system-ort"))]
+fn builder() -> Result<ort::environment::EnvironmentBuilder> {
+    Ok(ort::init())
+}
+
+/// The system runtime: `ORT_DYLIB_PATH`, else the versioned soname, else the plain one.
+#[cfg(feature = "system-ort")]
+fn builder() -> Result<ort::environment::EnvironmentBuilder> {
+    let candidates: Vec<String> = match std::env::var("ORT_DYLIB_PATH") {
+        Ok(p) if !p.is_empty() => vec![p],
+        _ => vec!["libonnxruntime.so.1".into(), "libonnxruntime.so".into()],
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for c in &candidates {
+        match ort::init_from(c) {
+            Ok(b) => return Ok(b),
+            Err(e) => errors.push(format!("{c}: {e}")),
+        }
+    }
+    anyhow::bail!(
+        "ONNX Runtime not found. Install onnxruntime-rocm (AMD GPU), onnxruntime-cuda (NVIDIA GPU) or onnxruntime-cpu, or set ORT_DYLIB_PATH.\n{}",
+        errors.join("\n")
+    )
 }
 
 pub struct Separator {
@@ -99,17 +124,10 @@ pub struct Separator {
 }
 
 impl Separator {
-    pub fn new(model: &Path) -> Result<Self> {
-        let threads: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let env: Environment = environment()?;
-        let session: Session = Session::builder(&env)?
-            .with_optimization_level(GraphOptimizationLevel::All)
-            .map_err(ort::Error::<()>::from)?
-            .with_intra_threads(threads)
-            .map_err(ort::Error::<()>::from)?
-            .commit_from_file(model)
-            .with_context(|| format!("loading model {}", model.display()))?;
-        Ok(Self { session })
+    /// On the GPU when Settings → Processing allows it; `stage` reports slow steps.
+    pub fn new(model: &Path, stage: &dyn Fn(&str)) -> Result<(Self, crate::compute::Placement)> {
+        let (session, placement) = crate::compute::separation_session(model, stage).with_context(|| format!("loading model {}", model.display()))?;
+        Ok((Self { session }, placement))
     }
 
     /// Planar [2*SEGMENT] chunk → planar [N_STEMS*2*SEGMENT] stems.

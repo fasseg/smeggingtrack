@@ -6,8 +6,16 @@ rust-version = "1.95"
 license = "MIT"
 description = "Backing track creator with HT-Demucs stem separation"
 
+[features]
+default = ["bundled-ort"]
+# ONNX Runtime downloaded at build time and linked in. CPU only.
+bundled-ort = ["ort/download-binaries", "ort/tls-native", "ort/copy-dylibs"]
+# The system's libonnxruntime, loaded at run time, with the GPU backends it was built with
+# (Arch: onnxruntime-rocm for AMD, onnxruntime-cuda for NVIDIA, onnxruntime-cpu).
+system-ort = ["ort/load-dynamic", "ort/migraphx", "ort/cuda"]
+
 [dependencies]
-ort = "=2.0.0-rc.15"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "api-31"] }
 symphonia = { version = "0.6.1", features = ["mp3"] }
 rubato = "5.1.1"
 cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio"] }
