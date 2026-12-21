@@ -1697,6 +1697,20 @@
     "type": "archive",
     "archive-type": "tar-gzip",
     "strip-components": 1,
+    "url": "https://static.crates.io/crates/egui-phosphor/egui-phosphor-0.15.0.crate",
+    "sha256": "966e90c503befb165ac15d297a7b1ae6efdd57af6bed43aae1063d00eb15dd2c",
+    "dest": "cargo/vendor/egui-phosphor-0.15.0"
+  },
+  {
+    "type": "inline",
+    "contents": "{\"package\":\"966e90c503befb165ac15d297a7b1ae6efdd57af6bed43aae1063d00eb15dd2c\",\"files\":{}}",
+    "dest": "cargo/vendor/egui-phosphor-0.15.0",
+    "dest-filename": ".cargo-checksum.json"
+  },
+  {
+    "type": "archive",
+    "archive-type": "tar-gzip",
+    "strip-components": 1,
     "url": "https://static.crates.io/crates/egui-wgpu/egui-wgpu-0.38.1.crate",
     "sha256": "e82e660b4546ed85f3130a3aed566861d59fa3b01ed2dc61c42b63224c64088e",
     "dest": "cargo/vendor/egui-wgpu-0.38.1"
@@ -5715,20 +5729,6 @@
     "type": "archive",
     "archive-type": "tar-gzip",
     "strip-components": 1,
-    "url": "https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate",
-    "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
-    "dest": "cargo/vendor/serde_json-1.0.157"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\":\"debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc\",\"files\":{}}",
-    "dest": "cargo/vendor/serde_json-1.0.157",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
-    "strip-components": 1,
     "url": "https://static.crates.io/crates/serde_repr/serde_repr-0.1.21.crate",
     "sha256": "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906",
     "dest": "cargo/vendor/serde_repr-0.1.21"
@@ -8313,20 +8313,6 @@
     "type": "inline",
     "contents": "{\"package\":\"7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14\",\"files\":{}}",
     "dest": "cargo/vendor/zlib-rs-0.6.10",
-    "dest-filename": ".cargo-checksum.json"
-  },
-  {
-    "type": "archive",
-    "archive-type": "tar-gzip",
-    "strip-components": 1,
-    "url": "https://static.crates.io/crates/zmij/zmij-1.0.23.crate",
-    "sha256": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b",
-    "dest": "cargo/vendor/zmij-1.0.23"
-  },
-  {
-    "type": "inline",
-    "contents": "{\"package\":\"29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b\",\"files\":{}}",
-    "dest": "cargo/vendor/zmij-1.0.23",
     "dest-filename": ".cargo-checksum.json"
   },
   {

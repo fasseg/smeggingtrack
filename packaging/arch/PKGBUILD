@@ -4,7 +4,7 @@ pkgver=0.4.0
 pkgrel=1
 pkgdesc="Backing track creator: split songs into stems (HT-Demucs 6s) and mix them"
 arch=('x86_64')
-license=('MIT')
+license=('MIT' 'OFL-1.1')
 depends=('alsa-lib' 'libpipewire' 'gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader' 'dbus')
 optdepends=('xdg-desktop-portal: native file dialogs'
             'zenity: fallback file dialogs')
@@ -39,4 +39,5 @@ package() {
     "$_srcroot/packaging/io.github.smeggingtrack.SmeggingTrack.metainfo.xml" |
     install -Dm644 /dev/stdin "$pkgdir/usr/share/metainfo/io.github.smeggingtrack.SmeggingTrack.metainfo.xml"
   install -Dm644 "$_srcroot/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$_srcroot/assets/fonts/Inter-LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Inter-LICENSE.txt"
 }

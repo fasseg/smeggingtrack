@@ -276,6 +276,11 @@ fn shots() {
 
     let mut h: Harness = Harness::new();
 
+    // 0. Empty window with recent songs.
+    let mut app: App = App::create(&h.ctx, AudioSettings::default(), Vec::new());
+    app.recent = vec![song.clone(), fresh.clone()];
+    h.shot(&mut app, &out.join("empty.png"));
+
     // 1. Separation in progress (uncached song).
     let mut app: App = App::create(&h.ctx, AudioSettings::default(), vec![fresh]);
     h.until(&mut app, 120, |a| a.job.as_ref().is_some_and(|j| j.status.lock().unwrap().progress > 0.4));
@@ -290,7 +295,7 @@ fn shots() {
     app.mixer.channels[4].mute.store(true, Ordering::Relaxed);
     app.mixer.channels[3].volume.set(0.6);
     app.mixer.seek_frames((19.3 * f64::from(SAMPLE_RATE)) as usize);
-    app.message = None;
+    app.toasts.clear();
     h.shot(&mut app, &out.join("main.png"));
 
     // 3. Drum notation alone.
@@ -298,11 +303,41 @@ fn shots() {
     app.mixer.seek_frames((5.1 * f64::from(SAMPLE_RATE)) as usize);
     h.shot(&mut app, &out.join("drums.png"));
 
-    // 4. Audio settings.
+    // 4. Settings, one shot per section.
     app.tabs.view.tracks = vec![0, 1, 2];
-    app.settings = Some(SettingsDialog::new(&app.audio, &app.model));
-    h.shot(&mut app, &out.join("settings.png"));
+    for (section, name) in [
+        (crate::settings::Section::Appearance, "settings.png"),
+        (crate::settings::Section::Audio, "settings-audio.png"),
+        (crate::settings::Section::Transcription, "settings-transcription.png"),
+    ] {
+        let mut dlg: SettingsDialog = SettingsDialog::new(&app.audio, &app.model);
+        dlg.section = section;
+        app.settings = Some(dlg);
+        h.shot(&mut app, &out.join(name));
+    }
+
+    // 5. The export help of a size without a download must not overlap its neighbours.
+    app.model.size = crate::muscriptor::Size::Large;
+    let mut dlg: SettingsDialog = SettingsDialog::new(&app.audio, &app.model);
+    dlg.section = crate::settings::Section::Transcription;
+    app.settings = Some(dlg);
+    h.shot(&mut app, &out.join("settings-large.png"));
+    app.settings = None;
+
+    // 6. The main view in every built-in theme.
+    app.mixer.seek_frames((19.3 * f64::from(SAMPLE_RATE)) as usize);
+    for t in crate::theme::builtins() {
+        app.appearance.theme = t.name.clone();
+        let slug: String = t.name.to_lowercase().replace(' ', "-");
+        h.shot(&mut app, &out.join(format!("theme-{slug}.png")));
+    }
+    app.appearance = crate::theme::Appearance::default();
+
+    // 7. A song without a tab.
+    app.tabs.doc = None;
+    h.shot(&mut app, &out.join("no-tab.png"));
 }
+
 
 /// `SHOTS_DIR=… DEMO_SONG=… cargo test transcription_shots -- --ignored` (needs the MuScriptor model).
 #[test]
@@ -322,7 +357,7 @@ fn transcription_shots() {
     h.until(&mut app, 120, |a| a.transcription.as_ref().is_some_and(|j| j.status.lock().unwrap().progress > 0.3));
     h.shot(&mut app, &out.join("transcribing.png"));
     h.until(&mut app, 600, |a| a.transcription.is_none());
-    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.message);
+    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.toasts.last());
     h.shot(&mut app, &out.join("transcribed.png"));
     app.set_tuning(crate::transcribe::tuning::Tuning::from_key("c-standard").unwrap());
     h.until(&mut app, 60, |a| a.transcription.is_none());
@@ -434,10 +469,10 @@ fn options_wiring() {
     // 1. Runs the model with these options and caches per variant.
     let t: Instant = Instant::now();
     app.start_transcription();
-    assert!(app.transcription.is_some(), "not started: {:?}", app.message);
+    assert!(app.transcription.is_some(), "not started: {:?}", app.toasts.last());
     h.until(&mut app, 600, |a| a.transcription.is_none());
     let first: Duration = t.elapsed();
-    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.message);
+    assert!(app.tabs.doc.is_some(), "no tab: {:?}", app.toasts.last());
     for part in ["guitar", "bass", "drums"] {
         assert!(dir.join(format!("{variant}-{part}.notes")).is_file(), "missing {part} cache");
     }
@@ -457,7 +492,7 @@ fn options_wiring() {
     app.parts = Parts([false, false, true]);
     app.start_transcription();
     h.until(&mut app, 60, |a| a.transcription.is_none());
-    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.message) };
+    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.toasts.last()) };
     assert_eq!(s.tracks.len(), 1);
 
     // 5. Re-fingering uses the settings that made the tab, not the current ones.
@@ -465,7 +500,7 @@ fn options_wiring() {
     app.parts = Parts::default();
     app.set_tuning(crate::transcribe::tuning::Tuning::from_key("d-standard").unwrap());
     h.until(&mut app, 60, |a| a.transcription.is_none());
-    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.message) };
+    let Some(crate::tab::TabDoc::Score(s)) = &app.tabs.doc else { panic!("no score: {:?}", app.toasts.last()) };
     assert_eq!(s.tracks.len(), 1, "re-fingered with current settings instead of the shown ones");
     assert_eq!(app.shown.as_ref().map(|r| r.source), Some(Source::NoVocals));
 

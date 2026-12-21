@@ -9,6 +9,8 @@ mod separate;
 mod settings;
 mod store;
 mod tab;
+mod theme;
+mod toast;
 mod transcribe;
 
 use eframe::egui;

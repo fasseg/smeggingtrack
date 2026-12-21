@@ -2,6 +2,7 @@
 
 use super::notation::{self, Clef, MeasureCtx, Pen};
 use super::{TabBeat, TabDoc, TabScore, TabTrack, TrackKind};
+use crate::theme::{self, icon};
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2};
 
 const LINE_GAP: f32 = 13.0;
@@ -22,8 +23,6 @@ const MAX_SCALE: f32 = 1.3;
 pub const MIN_SCALE: f32 = 0.75;
 const NAV_H: f32 = 26.0;
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-const CURSOR: Color32 = Color32::from_rgb(90, 170, 255);
-const MARKER: Color32 = Color32::from_rgb(230, 170, 60);
 
 pub struct TabView {
     /// Selected tracks, drawn top to bottom.
@@ -306,11 +305,11 @@ impl TabView {
         // Page navigation bar.
         ui.horizontal(|ui| {
             ui.set_height(NAV_H - 4.0);
-            if ui.add_enabled(self.page > 0, egui::Button::new("◀")).clicked() {
+            if ui.add_enabled(self.page > 0, egui::Button::new(theme::ic(icon::CARET_LEFT))).clicked() {
                 self.turn(-1);
             }
             ui.label(format!("Page {} / {}", self.page + 1, self.pages));
-            if ui.add_enabled(self.page + 1 < self.pages, egui::Button::new("▶")).clicked() {
+            if ui.add_enabled(self.page + 1 < self.pages, egui::Button::new(theme::ic(icon::CARET_RIGHT))).clicked() {
                 self.turn(1);
             }
             ui.weak(format!("zoom {:.0}%", lay.scale * 100.0));
@@ -324,13 +323,16 @@ impl TabView {
 
         let (rect, _) = ui.allocate_exact_size(page_size, Sense::hover());
         let painter: Painter = ui.painter_at(rect);
+        let pal: std::sync::Arc<theme::Palette> = theme::palette(ui.ctx());
         let ctx = Ctx {
             painter: &painter,
             s: lay.scale,
-            fg: ui.visuals().text_color(),
-            dim: ui.visuals().weak_text_color(),
-            bg: ui.visuals().panel_fill,
-            sel: ui.visuals().selection.bg_fill,
+            fg: pal.ink.into(),
+            dim: pal.ink_dim.into(),
+            bg: pal.paper.into(),
+            sel: pal.cursor.alpha(if pal.dark { 0.25 } else { 0.14 }),
+            cursor: pal.cursor.into(),
+            marker: pal.marker.into(),
         };
         let Some(systems) = lay.pages.get(self.page) else { return };
         let mut y: f32 = rect.top();
@@ -359,6 +361,8 @@ struct Ctx<'a> {
     dim: Color32,
     bg: Color32,
     sel: Color32,
+    cursor: Color32,
+    marker: Color32,
 }
 
 impl Ctx<'_> {
@@ -411,7 +415,7 @@ impl Ctx<'_> {
         {
             let k: usize = ci - base;
             let r: Rect = Rect::from_min_max(Pos2::new(cell_x[k], top + 2.0 * s), Pos2::new(cell_x[k] + widths[k], sys_bottom + lanes.last().map_or(STAFF_PAD, |l| l.bot_pad) * s));
-            self.painter.rect_filled(r, 3.0, self.sel.gamma_multiply(0.25));
+            self.painter.rect_filled(r, 3.0, self.sel);
             let _ = m;
         }
 
@@ -457,14 +461,14 @@ impl Ctx<'_> {
                 hx += 38.0 * s;
             }
             if let Some(mk) = &info.marker {
-                self.text(Pos2::new(hx, head_y), Align2::LEFT_CENTER, mk, 11.0, MARKER);
+                self.text(Pos2::new(hx, head_y), Align2::LEFT_CENTER, mk, 11.0, self.marker);
             }
 
             // Collapsed block bracket "×N" (drawn once per unit per system).
             if unit.reps > 1 && prev_unit != Some(cell.unit) {
                 let span: f32 = (k..cells.len()).take_while(|j| cells[*j].unit == cell.unit).map(|j| widths[j]).sum();
                 let by: f32 = top + SYS_HEADER * s - 3.0 * s;
-                let stroke: Stroke = Stroke::new(1.5, MARKER);
+                let stroke: Stroke = Stroke::new(1.5, self.marker);
                 self.painter.line_segment([Pos2::new(cx + 3.0 * s, by), Pos2::new(cx + span - 3.0 * s, by)], stroke);
                 self.painter.line_segment([Pos2::new(cx + 3.0 * s, by), Pos2::new(cx + 3.0 * s, by + 4.0 * s)], stroke);
                 self.painter.line_segment([Pos2::new(cx + span - 3.0 * s, by), Pos2::new(cx + span - 3.0 * s, by + 4.0 * s)], stroke);
@@ -474,7 +478,7 @@ impl Ctx<'_> {
                 {
                     label = format!("{}/{}", (pm - unit.start) / unit.len + 1, unit.reps);
                 }
-                self.text(Pos2::new(cx + span - 6.0 * s, head_y), Align2::RIGHT_CENTER, label, 10.0, MARKER);
+                self.text(Pos2::new(cx + span - 6.0 * s, head_y), Align2::RIGHT_CENTER, label, 10.0, self.marker);
             }
             prev_unit = Some(cell.unit);
 
@@ -511,7 +515,7 @@ impl Ctx<'_> {
                 && cell_index_matches(units, cell, ci)
             {
                 let px: f32 = beat_x(cx, cw, lead, s, frac);
-                self.painter.line_segment([Pos2::new(px, top + SYS_HEADER * s), Pos2::new(px, sys_bottom + 6.0 * s)], Stroke::new(2.0 * s.max(0.8), CURSOR));
+                self.painter.line_segment([Pos2::new(px, top + SYS_HEADER * s), Pos2::new(px, sys_bottom + 6.0 * s)], Stroke::new(2.0 * s.max(0.8), self.cursor));
             }
         }
         for (l, sy) in lanes.iter().zip(&staff_tops) {
