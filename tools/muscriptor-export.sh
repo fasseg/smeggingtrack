@@ -9,8 +9,10 @@
 #
 # Usage: tools/muscriptor-export.sh <small|medium|large> [dest-dir]
 #   dest-dir defaults to the dir SmeggingTrack reads ($SMEGGINGTRACK_MUSCRIPTOR_DIR/<size>).
-#   MUSCRIPTOR_CKPT=/path/model.safetensors  reuse a downloaded checkpoint
-#   WORK=/path                               build dir (default: temp dir, removed after)
+#   MUSCRIPTOR_CKPT=/path/model.safetensors  use this checkpoint instead of the downloaded one
+#   WORK=/path                               build dir (default: a temp dir in ~/.cache, removed after)
+# The checkpoint is downloaded once to ~/.cache/smeggingtrack/muscriptor-checkpoints/<size> and
+# reused by later exports; delete that dir to free the space.
 set -euo pipefail
 
 size="${1:-}"
@@ -21,9 +23,12 @@ UPSTREAM_REV=2d8f3289cd65b743fb2aee9ce78131214a744ca4
 
 base="${SMEGGINGTRACK_MUSCRIPTOR_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/smeggingtrack/muscriptor}"
 dest="${2:-$base/$size}"
+# In the home directory: the venv and checkpoint are large, and /tmp or /var/tmp are often small.
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/smeggingtrack"
 work="${WORK:-}"
 if [[ -z "$work" ]]; then
-    work="$(mktemp -d "${TMPDIR:-/var/tmp}/muscriptor-export.XXXXXX")"
+    mkdir -p "$cache"
+    work="$(mktemp -d "$cache/export.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
 fi
 mkdir -p "$work"
@@ -43,23 +48,30 @@ git -C "$work/muscriptor" checkout -q FETCH_HEAD
 
 ckpt="${MUSCRIPTOR_CKPT:-}"
 if [[ -z "$ckpt" ]]; then
-    echo "== Downloading MuScriptor/muscriptor-$size (gated)"
-    if ! "$work/venv/bin/hf" auth whoami >/dev/null 2>&1; then
-        echo "Not logged in to Hugging Face: run 'hf auth login' or set HF_TOKEN" >&2
-        exit 1
+    ckpt_dir="$cache/muscriptor-checkpoints/$size"
+    ckpt="$ckpt_dir/model.safetensors"
+    if [[ -s "$ckpt" ]]; then
+        echo "== Reusing checkpoint $ckpt"
+    else
+        echo "== Downloading MuScriptor/muscriptor-$size (gated) to $ckpt_dir"
+        if ! "$work/venv/bin/hf" auth whoami >/dev/null 2>&1; then
+            echo "Not logged in to Hugging Face: run 'hf auth login' or set HF_TOKEN" >&2
+            exit 1
+        fi
+        mkdir -p "$ckpt_dir"
+        "$work/venv/bin/hf" download "MuScriptor/muscriptor-$size" model.safetensors config.json --local-dir "$ckpt_dir"
     fi
-    "$work/venv/bin/hf" download "MuScriptor/muscriptor-$size" model.safetensors config.json --local-dir "$work/ckpt"
-    ckpt="$work/ckpt/model.safetensors"
 fi
 
 echo "== Exporting"
 "$py" -I "$here/muscriptor_export.py" --size "$size" --checkpoint "$ckpt" --reference "$work/muscriptor" --out "$work/out"
 
 mkdir -p "$dest"
-for f in cond.onnx lm-int8.onnx; do
+# The GPU decoder (lm-gpu-*) is optional: SmeggingTrack uses it when a GPU backend works.
+for f in cond.onnx lm-int8.onnx lm-gpu.weights lm-gpu-prefill.onnx lm-gpu-step.onnx; do
     cp "$work/out/$f" "$dest/$f.part" && mv "$dest/$f.part" "$dest/$f"
 done
 # Tells SmeggingTrack these are local exports (no pinned checksums).
-echo "muscriptor-export 1 $size" > "$dest/exported"
+echo "muscriptor-export 2 $size" > "$dest/exported"
 echo "Done: $dest"
 echo "The weights are CC BY-NC 4.0 (non-commercial) with the MuScriptor conditions of use."

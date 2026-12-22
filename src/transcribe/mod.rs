@@ -384,7 +384,7 @@ pub fn run(set: &StemSet, req: &Request, dir: &Path, out: &Path, stage: &dyn Fn(
                 let label: String = format!("Transcribing {} ({}/{})", spec.name.to_lowercase(), n + 1, selected.len());
                 stage(&label, 0.0);
                 let inst: Instruments<'_> = Instruments { groups: spec.groups, programs: spec.programs, drums: spec.drums };
-                let notes: Vec<Note> = m.transcribe(&audio, &inst, req.decoding, &|p: f32| stage(&label, p), &cancelled)?;
+                let notes: Vec<Note> = m.transcribe(&audio, &inst, req.decoding, &|s: &str| stage(s, 0.0), &|p: f32| stage(&label, p), &cancelled)?;
                 // Saved right away: cancelling a later part keeps this one.
                 if let Err(e) = save_part(dir, req, i, &notes) {
                     eprintln!("could not save transcription notes: {e:#}");
@@ -595,7 +595,7 @@ mod tests {
         let mut model: Transcriber = Transcriber::new(Size::Small).unwrap();
         for spec in &SPECS {
             let inst: Instruments<'_> = Instruments { groups: spec.groups, programs: spec.programs, drums: spec.drums };
-            let notes: Vec<Note> = model.transcribe(&audio, &inst, Decoding::default(), &|_| {}, &|| false).unwrap();
+            let notes: Vec<Note> = model.transcribe(&audio, &inst, Decoding::default(), &|_: &str| {}, &|_| {}, &|| false).unwrap();
             let head: Vec<String> = notes.iter().take(16).map(|n| format!("{:.2}-{:.2}:{}/p{}", n.onset, n.offset, n.pitch, n.program)).collect();
             eprintln!("{}: {} notes; {}", spec.name, notes.len(), head.join(" "));
         }

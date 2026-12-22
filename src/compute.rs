@@ -131,6 +131,18 @@ impl Backend {
         unreachable!()
     }
 
+    /// ONNX Runtime's name for the backend's device memory (MIGraphX uses HIP memory; bindings
+    /// match it by device, and ONNX Runtime 1.32 only accepts the standard names here).
+    #[allow(unreachable_code)]
+    fn device_memory(self) -> &'static str {
+        #[cfg(feature = "system-ort")]
+        return match self {
+            Backend::MiGraphX => "Hip",
+            Backend::Cuda => "Cuda",
+        };
+        unreachable!()
+    }
+
     /// Compiled into the loaded ONNX Runtime (says nothing about a usable GPU).
     #[allow(unreachable_code)]
     fn available(self) -> bool {
@@ -226,45 +238,150 @@ pub fn separation_session(model: &Path, stage: &dyn Fn(&str)) -> Result<(Session
     Ok((s, p))
 }
 
-/// Compiled models are cached per model file; MIGraphX compiling HT-Demucs takes minutes.
+/// Where the backend keeps compiled models for `model` (one directory per model file, version
+/// and input shapes, `variant`); MIGraphX compiling HT-Demucs takes minutes. ONNX Runtime names
+/// the files inside.
 #[allow(dead_code)]
-fn compiled_cache(model: &Path, backend: &str) -> Result<PathBuf> {
+fn compiled_cache(model: &Path, backend: &str, variant: &str) -> Result<PathBuf> {
     let meta: std::fs::Metadata = std::fs::metadata(model)?;
     let stem: String = model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let dir: PathBuf = dirs::cache_dir().context("no cache dir")?.join("smeggingtrack").join(backend.to_lowercase());
+    // Weights may live in a shared external file that is replaced with the model: the model
+    // file's modification time stands in for them.
+    let modified: u64 = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let name: String = if variant.is_empty() { format!("{stem}-{}-{modified}", meta.len()) } else { format!("{stem}-{variant}-{}-{modified}", meta.len()) };
+    let dir: PathBuf = dirs::cache_dir().context("no cache dir")?.join("smeggingtrack").join(backend.to_lowercase()).join(name);
     std::fs::create_dir_all(&dir)?;
-    Ok(dir.join(format!("{stem}-{}.mxr", meta.len())))
+    Ok(dir)
 }
 
-#[allow(unused_variables, unreachable_code)]
+/// MIGraphX with string options: ONNX Runtime 1.32 caches compiled models in a directory
+/// (`migraphx_model_cache_dir`), which ort's typed MIGraphX options can't set.
+#[cfg(feature = "system-ort")]
+fn append_migraphx(builder: &mut ort::session::builder::SessionBuilder, cache_dir: &Path) -> Result<()> {
+    use ort::AsPointer;
+    use std::ffi::{c_char, CString};
+    let options: [(CString, CString); 2] = [
+        (CString::new("device_id")?, CString::new("0")?),
+        (CString::new("migraphx_model_cache_dir")?, CString::new(cache_dir.to_string_lossy().into_owned())?),
+    ];
+    let keys: Vec<*const c_char> = options.iter().map(|(k, _)| k.as_ptr()).collect();
+    let values: Vec<*const c_char> = options.iter().map(|(_, v)| v.as_ptr()).collect();
+    let name: CString = CString::new("MIGraphX")?;
+    // SAFETY: the builder's options pointer is live; names and values outlive the call, which copies them.
+    let status = unsafe { (ort::api().SessionOptionsAppendExecutionProvider)(builder.ptr_mut(), name.as_ptr(), keys.as_ptr(), values.as_ptr(), keys.len()) };
+    // SAFETY: the status comes straight from the ONNX Runtime API.
+    unsafe { ort::Error::result_from_status(status) }?;
+    Ok(())
+}
+
+/// A session placed entirely on a GPU, with where its device memory lives.
+pub struct GpuSession {
+    pub session: Session,
+    /// e.g. "GPU (MIGraphX)".
+    pub backend: String,
+    device: &'static str,
+}
+
+impl GpuSession {
+    /// Memory on the session's GPU, for outputs that stay there between runs.
+    pub fn device_memory(&self) -> Result<ort::memory::MemoryInfo<'static>> {
+        use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+        Ok(MemoryInfo::new(AllocationDevice::new(self.device), 0, AllocatorType::Device, MemoryType::Default)?)
+    }
+}
+
+/// A session for `model` on the first GPU backend that takes the whole graph, or an error
+/// (nothing falls back to the CPU here). `dims` fixes the graph's symbolic dimensions, so its
+/// shapes are static: shape computations fold away and graph compilers specialise once.
+/// Honours Settings → Processing (CPU only: error).
+pub fn gpu_only_session(model: &Path, dims: &[(&str, usize)], stage: &dyn Fn(&str)) -> Result<GpuSession> {
+    anyhow::ensure!(preference() != Device::Cpu, "Settings → Processing is set to CPU only");
+    engine::environment()?;
+    let mut notes: Vec<String> = Vec::new();
+    for b in Backend::all().iter().copied().filter(|b| b.available()) {
+        match gpu_session_variant(b, model, dims, true, stage) {
+            Ok(session) => return Ok(GpuSession { session, backend: format!("GPU ({})", b.name()), device: b.device_memory() }),
+            Err(e) => notes.push(format!("{}: {}", b.name(), short(&e))),
+        }
+    }
+    anyhow::ensure!(!notes.is_empty(), "{}", gpu_hint());
+    anyhow::bail!("no GPU backend worked:\n{}", notes.join("\n"))
+}
+
 fn gpu_session(b: Backend, model: &Path, stage: &dyn Fn(&str)) -> Result<Session> {
+    gpu_session_variant(b, model, &[], false, stage)
+}
+
+/// Serialises changes of the working directory (see `in_model_dir`).
+static CWD: Mutex<()> = Mutex::new(());
+
+/// Run `f` with the working directory set to `model`'s directory, then restore it. MIGraphX
+/// reads a model's external weight files relative to the working directory (ONNX Runtime doesn't
+/// pass it the model's directory), and it parses the model while the session is created.
+#[allow(dead_code)]
+fn in_model_dir<T>(model: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(dir) = model.parent().filter(|d| !d.as_os_str().is_empty()) else { return f() };
+    let _guard = CWD.lock().unwrap_or_else(|e| e.into_inner());
+    let before: PathBuf = std::env::current_dir()?;
+    std::env::set_current_dir(dir).with_context(|| format!("entering {}", dir.display()))?;
+    let out: Result<T> = f();
+    std::env::set_current_dir(&before).with_context(|| format!("returning to {}", before.display()))?;
+    out
+}
+
+/// `dims`: symbolic dimensions fixed to these sizes (also part of the compiled-model cache key).
+/// `whole`: every node on the GPU, or fail (no silent per-node CPU fallback).
+#[allow(unused_variables, unreachable_code)]
+fn gpu_session_variant(b: Backend, model: &Path, dims: &[(&str, usize)], whole: bool, stage: &dyn Fn(&str)) -> Result<Session> {
     #[cfg(feature = "system-ort")]
     {
-        let commit = |ep: ort::ep::ExecutionProviderDispatch| -> Result<Session> {
-            Ok(cpu_builder()?
-                .with_execution_providers([ep.error_on_failure()])
-                .map_err(ort::Error::<()>::from)?
-                .commit_from_file(model)?)
+        let variant: String = dims.iter().map(|(n, v)| format!("{n}{v}")).collect::<Vec<String>>().join("-");
+        let commit = |cache_dir: Option<&Path>| -> Result<Session> {
+            let mut builder: ort::session::builder::SessionBuilder = cpu_builder()?;
+            for (name, size) in dims {
+                builder = builder.with_dimension_override(*name, *size as i64).map_err(ort::Error::<()>::from)?;
+            }
+            // SMEGGINGTRACK_GPU_CPU_NODES: let single nodes run on the CPU (diagnostics).
+            if whole && std::env::var_os("SMEGGINGTRACK_GPU_CPU_NODES").is_none() {
+                builder = builder.with_disable_cpu_fallback().map_err(ort::Error::<()>::from)?;
+            }
+            // Diagnostics: ONNX Runtime's own log (node placement, compiler messages) on stderr.
+            if std::env::var_os("SMEGGINGTRACK_ORT_LOG").is_some() {
+                builder = builder
+                    .with_logger(std::sync::Arc::new(|level: ort::logging::LogLevel, _: &str, _: &str, at: &str, message: &str| {
+                        eprintln!("[ort {level:?}] {at}: {message}");
+                    }))
+                    .map_err(ort::Error::<()>::from)?
+                    .with_log_level(ort::logging::LogLevel::Verbose)
+                    .map_err(ort::Error::<()>::from)?;
+            }
+            match (b, cache_dir) {
+                (Backend::MiGraphX, Some(dir)) => append_migraphx(&mut builder, dir)?,
+                _ => builder = builder.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()]).map_err(ort::Error::<()>::from)?,
+            }
+            let model: PathBuf = std::path::absolute(model)?;
+            in_model_dir(&model, || Ok(builder.commit_from_file(&model)?))
         };
         return match b {
             Backend::MiGraphX => {
-                let cache: PathBuf = compiled_cache(model, "migraphx")?;
-                let path: String = cache.to_string_lossy().into_owned();
-                if cache.is_file() {
+                let cache: PathBuf = compiled_cache(model, "migraphx", &variant)?;
+                let cached: bool = std::fs::read_dir(&cache).is_ok_and(|mut d| d.next().is_some());
+                if cached {
                     stage("Loading the model compiled for your GPU");
-                    match commit(ort::ep::MIGraphX::default().with_load_model(&path).build()) {
+                    match commit(Some(&cache)) {
                         Ok(s) => return Ok(s),
                         // Stale after a ROCm update: compile again.
                         Err(e) => {
-                            eprintln!("compiled model {} unusable ({e:#}), recompiling", cache.display());
-                            let _ = std::fs::remove_file(&cache);
+                            eprintln!("compiled model in {} unusable ({e:#}), recompiling", cache.display());
+                            let _ = std::fs::remove_dir_all(&cache);
+                            std::fs::create_dir_all(&cache)?;
                         }
                     }
                 }
                 stage("Compiling the model for your GPU (first run only, can take a few minutes)");
-                commit(ort::ep::MIGraphX::default().with_save_model(&path).build())
+                commit(Some(&cache))
             }
-            Backend::Cuda => commit(ort::ep::CUDA::default().build()),
+            Backend::Cuda => commit(None),
         };
     }
     anyhow::bail!("no GPU backends in this build")

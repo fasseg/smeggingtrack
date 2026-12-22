@@ -1,11 +1,14 @@
 //! MuScriptor ONNX inference: `cond.onnx` (audio → prefix) + `lm-int8.onnx` (greedy decoder, explicit KV cache).
+//! Local exports also carry a fixed-shape fp16 decoder for GPUs (`gpu.rs`), used when one works.
 
 use super::events::{self, Tracker, EOS, VOCAB};
+use super::gpu::{self, GpuLm};
 use super::Size;
+use crate::compute::Device;
 use anyhow::{anyhow, Context, Result};
 use ort::session::{Session, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorRef};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -47,6 +50,12 @@ pub struct Transcriber {
     /// The decoder takes several rows per call (`tools/muscriptor-export.sh`); the hosted
     /// conversion is fixed to one.
     batched: bool,
+    /// Where the GPU decoder files are, if this model has them.
+    gpu_dir: Option<PathBuf>,
+    /// For the current decoding settings; rebuilt when they change.
+    gpu: Option<GpuLm>,
+    /// Why the GPU decoder isn't used after it failed; it isn't tried again.
+    gpu_failed: Option<String>,
 }
 
 /// CPU: the decoder's shapes change every step, which GPU graph compilers would recompile.
@@ -212,13 +221,58 @@ fn gather_rows(v: &DynValue, idx: &[usize]) -> Result<DynValue> {
 impl Transcriber {
     pub fn new(size: Size) -> Result<Self> {
         let (cond, lm) = size.paths()?;
+        let gpu_dir: Option<PathBuf> = lm.parent().filter(|d| gpu::present(d)).map(Path::to_path_buf);
         let lm: Session = session(&lm)?;
         let batched: bool = lm
             .inputs()
             .iter()
             .find(|i| i.name() == "tokens")
             .is_some_and(|i| matches!(i.dtype(), ort::value::ValueType::Tensor { shape, .. } if shape.first().is_some_and(|d| *d < 0)));
-        Ok(Self { cond: session(&cond)?, lm, dims: dims(size), batched })
+        Ok(Self { cond: session(&cond)?, lm, dims: dims(size), batched, gpu_dir, gpu: None, gpu_failed: None })
+    }
+
+    /// Where the decoder runs, e.g. "GPU (MIGraphX)", or "CPU" with the reason.
+    pub fn placement(&self) -> String {
+        match (&self.gpu, &self.gpu_failed, &self.gpu_dir) {
+            (Some(g), _, _) => g.backend().to_owned(),
+            (None, Some(why), _) => format!("CPU (GPU decoder failed: {why})"),
+            (None, None, None) => "CPU (this model has no GPU decoder; export it with tools/muscriptor-export.sh)".into(),
+            (None, None, Some(_)) => "CPU".into(),
+        }
+    }
+
+    /// Load (or compile) the GPU decoder for `dec`, unless the CPU is wanted. With GPU only,
+    /// failing is an error; otherwise the CPU decoder is used and the reason kept.
+    fn prepare_gpu(&mut self, dec: Decoding, stage: &dyn Fn(&str)) -> Result<()> {
+        let pref: Device = crate::compute::preference();
+        let Some(dir) = self.gpu_dir.clone() else { return Ok(()) };
+        if pref == Device::Cpu || self.gpu_failed.is_some() {
+            self.gpu = None;
+            return Ok(());
+        }
+        let branches: usize = if dec.guided() { 2 } else { 1 };
+        if self.gpu.as_ref().is_some_and(|g| g.beams == dec.beam && g.branches == branches) {
+            return Ok(());
+        }
+        // Free the old sessions' device memory first.
+        self.gpu = None;
+        match GpuLm::new(&dir, dec.beam, branches, stage) {
+            Ok(g) => self.gpu = Some(g),
+            Err(e) => self.gpu_lost(e)?,
+        }
+        Ok(())
+    }
+
+    /// The GPU decoder failed: an error with GPU only, else remember why and use the CPU.
+    fn gpu_lost(&mut self, e: anyhow::Error) -> Result<()> {
+        self.gpu = None;
+        if crate::compute::preference() == Device::Gpu {
+            return Err(e.context("GPU decoder (Settings → Processing is set to GPU only)"));
+        }
+        let why: String = format!("{e:#}").split("\nStacktrace:").next().unwrap_or_default().trim().to_owned();
+        eprintln!("GPU decoder unavailable, decoding on the CPU: {why}");
+        self.gpu_failed = Some(why);
+        Ok(())
     }
 
     fn empty_cache(&self, rows: usize) -> Result<Cache> {
@@ -414,6 +468,74 @@ impl Transcriber {
         best(beams, forced)
     }
 
+    /// `decode_chunk_batched` on the GPU decoder: a fixed number of cache rows (beams × CFG
+    /// branches, both branches in one call), reordered on the device by `src`; rows of ended
+    /// beams idle.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_chunk_gpu(
+        &mut self,
+        prompt: Vec<i64>,
+        prefix: &DynValue,
+        null: Option<&DynValue>,
+        dec: Decoding,
+        forbidden: &[bool],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<i64>> {
+        let dim: usize = self.dims.dim;
+        let g: &mut GpuLm = self.gpu.as_mut().context("no GPU decoder")?;
+        let forced: usize = prompt.len() - 1;
+        let cond: &[f32] = prefix.try_extract_tensor::<f32>()?.1;
+        let uncond: Option<&[f32]> = null.map(|n| n.try_extract_tensor::<f32>()).transpose()?.map(|t| t.1);
+        let embeds: Vec<&[f32]> = std::iter::once(cond).chain(uncond).collect();
+        anyhow::ensure!(embeds.len() == g.branches, "GPU decoder prepared for other decoding settings");
+        let (width, branches, rows): (usize, usize, usize) = (g.beams, g.branches, g.rows());
+        let (logits, card) = g.prefill(&embeds, dim, &prompt)?;
+        anyhow::ensure!(card >= VOCAB && logits.len() == branches * card, "GPU decoder output doesn't match the model size");
+        let row = |l: &[f32], r: usize| l[r * card..r * card + VOCAB].to_vec();
+        let logp: Vec<f32> = guide(row(&logits, 0), (branches == 2).then(|| row(&logits, 1)).as_deref(), dec, forbidden);
+        let mut pos: usize = cond.len() / dim + prompt.len();
+        let mut beams: Vec<Hyp<usize>> = vec![Hyp { tokens: Vec::new(), score: 0.0, ended: false, logp, state: Some(0) }];
+        while !beams.iter().all(|h| h.ended) {
+            anyhow::ensure!(!cancelled(), "cancelled");
+            let mut next: Vec<Hyp<usize>> = Vec::with_capacity(width);
+            for (bi, tok, raw) in select(&beams, forced, width) {
+                let parent: &Hyp<usize> = &beams[bi];
+                let mut tokens: Vec<i64> = parent.tokens.clone();
+                let Some(tok) = tok else {
+                    next.push(Hyp { tokens, logp: Vec::new(), state: None, ..*parent });
+                    continue;
+                };
+                tokens.push(tok);
+                let ended: bool = tok == EOS || forced + tokens.len() >= MAX_TOKENS;
+                let state: Option<usize> = if ended { None } else { Some(parent.state.context("live beam without cache")?) };
+                next.push(Hyp { tokens, score: raw, ended, logp: Vec::new(), state });
+            }
+            // Live beams take rows 0.., continuing their parent's row; idle rows keep their own.
+            let mut tokens: Vec<i64> = vec![EOS; rows];
+            let mut src: Vec<i64> = (0..rows as i64).collect();
+            let mut live: usize = 0;
+            for h in next.iter_mut().filter(|h| !h.ended) {
+                let parent: usize = h.state.context("live beam without row")?;
+                for b in 0..branches {
+                    tokens[b * width + live] = *h.tokens.last().unwrap_or(&EOS);
+                    src[b * width + live] = (b * width + parent) as i64;
+                }
+                h.state = Some(live);
+                live += 1;
+            }
+            if live > 0 {
+                let (l, _) = g.step(&tokens, &src, pos)?;
+                pos += 1;
+                for h in next.iter_mut().filter(|h| !h.ended) {
+                    let r: usize = h.state.context("live beam without row")?;
+                    h.logp = guide(row(&l, r), (branches == 2).then(|| row(&l, width + r)).as_deref(), dec, forbidden);
+                }
+            }
+            beams = next;
+        }
+        best(beams, forced)
+    }
+
     /// One batched decoder call: `rows` × `s` tokens; logits are `rows` × `VOCAB`.
     fn run_rows(&mut self, tokens: Vec<i64>, rows: usize, s: usize, prefix: &DynValue, past: &Cache) -> Result<(Vec<f32>, Cache)> {
         let tokens: Tensor<i64> = Tensor::from_array(([rows, s], tokens))?;
@@ -439,10 +561,15 @@ impl Transcriber {
         audio: &[f32],
         inst: &Instruments<'_>,
         dec: Decoding,
+        stage: &dyn Fn(&str),
         progress: &dyn Fn(f32),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<events::Note>> {
         let dec: Decoding = dec.clamped();
+        self.prepare_gpu(dec, stage)?;
+        if std::env::var_os("SMEGGINGTRACK_TRACE").is_some() || std::env::var_os("SMEGGINGTRACK_DECODER_INFO").is_some() {
+            eprintln!("transcription decoder: {}", self.placement());
+        }
         let forbidden: Vec<bool> = (0..VOCAB as i64)
             .map(|id| (events::is_program(id) && !inst.programs.iter().any(|p| events::program_token(*p) == id)) || (events::is_drum(id) && !inst.drums))
             .collect();
@@ -473,10 +600,18 @@ impl Transcriber {
             }
             prompt[1..].iter().for_each(|t| tracker.feed(*t));
             let prefix: DynValue = self.prefix(&chunk, inst.groups)?;
-            let emitted: Vec<i64> = if self.batched && dec.beam > 1 {
-                self.decode_chunk_batched(prompt, &prefix, null.as_ref(), dec, &forbidden, cancelled)?
-            } else {
-                self.decode_chunk(prompt, &prefix, null.as_ref(), dec, &forbidden, cancelled)?
+            let mut emitted: Option<Vec<i64>> = None;
+            if self.gpu.is_some() {
+                match self.decode_chunk_gpu(prompt.clone(), &prefix, null.as_ref(), dec, &forbidden, cancelled) {
+                    Ok(t) => emitted = Some(t),
+                    Err(e) if cancelled() => return Err(e),
+                    Err(e) => self.gpu_lost(e)?,
+                }
+            }
+            let emitted: Vec<i64> = match emitted {
+                Some(t) => t,
+                None if self.batched && dec.beam > 1 => self.decode_chunk_batched(prompt, &prefix, null.as_ref(), dec, &forbidden, cancelled)?,
+                None => self.decode_chunk(prompt, &prefix, null.as_ref(), dec, &forbidden, cancelled)?,
             };
             emitted.iter().for_each(|t| tracker.feed(*t));
             if trace {

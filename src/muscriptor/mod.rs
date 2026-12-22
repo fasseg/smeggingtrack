@@ -5,6 +5,7 @@
 //! the MIT-licensed upstream code (github.com/muscriptor/muscriptor).
 
 pub mod events;
+pub mod gpu;
 pub mod model;
 
 use crate::engine;
